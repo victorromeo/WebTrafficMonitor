@@ -1,5 +1,5 @@
 # Web Traffic Monitor. Run "make help" for the list of targets.
-# Needs Go 1.24 or later. "make dist" also needs tar and zip.
+# Needs Go 1.24 or later. On Windows, make.bat has the same targets.
 
 GO       ?= go
 PKG      ?= ./...
@@ -50,14 +50,11 @@ check: vet build test ## Everything to run before a commit
 demo: build ## Start the dashboard with simulated traffic
 	./$(BIN) demo
 
-dist: $(PLATFORMS:%=dist-%) ## Build the packages for Windows, macOS and Linux in dist/
+dist: ## Build the packages for Windows, macOS and Linux in dist/
+	$(GO) run ./tools/dist
 
 $(PLATFORMS:%=dist-%): dist-%:
-	mkdir -p dist/wtm-$*
-	CGO_ENABLED=0 GOOS=$(word 1,$(subst -, ,$*)) GOARCH=$(word 2,$(subst -, ,$*)) \
-		$(GO) build -trimpath -ldflags "-s -w" -o dist/wtm-$*/wtm$(if $(findstring windows,$*),.exe) .
-	cp README.md THIRD-PARTY.md LICENSE $(if $(findstring linux,$*),wtm.service) dist/wtm-$*/
-	cd dist && $(if $(findstring windows,$*),zip -qr -FS wtm-$*.zip wtm-$*,tar czf wtm-$*.tar.gz wtm-$*)
+	$(GO) run ./tools/dist $*
 
 clean: ## Remove what was built
 	rm -rf dist wtm wtm.exe

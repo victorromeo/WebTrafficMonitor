@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -87,7 +88,7 @@ func TestPrograms(t *testing.T) {
 	e.Close()
 	e = open(t, dir, nil)
 	e.ScanConfigs()
-	if f := e.Configs(); len(f.Files) != 1 || f.Files[0].Path != app+"/web.config" || len(f.Chain.Breaks) != 0 || n() != 4 {
+	if f := e.Configs(); len(f.Files) != 1 || f.Files[0].Path != filepath.Join(app, "web.config") || len(f.Chain.Breaks) != 0 || n() != 4 {
 		t.Fatalf("%+v", f.Files)
 	}
 }
