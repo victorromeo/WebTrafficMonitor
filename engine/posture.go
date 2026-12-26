@@ -248,7 +248,7 @@ func (e *Engine) stepChanges(s *Source, d *detector, t int64, m *Minute, hit map
 		return
 	}
 	for _, c := range m.Changes {
-		if d.trust.has(c.Client) {
+		if d.trust.has(c.Client) || c.Kind == "pair" && slices.ContainsFunc(strings.Split(c.What, " and "), d.trust.has) {
 			continue
 		}
 		rule := c.Kind

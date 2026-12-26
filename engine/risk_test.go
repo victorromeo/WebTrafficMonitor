@@ -13,7 +13,7 @@ import (
 	"webtrafficmonitor/parse"
 )
 
-func rated(t *testing.T, e *Engine, ip string) [4]int64 {
+func rated(t *testing.T, e *Engine, ip string) [nLevels]int64 {
 	t.Helper()
 	f, err := e.Search(Filter{IP: ip, To: 1 << 60})
 	if err != nil {
@@ -69,7 +69,7 @@ func TestLevels(t *testing.T) {
 	check := func(when string) {
 		t.Helper()
 		// 24 hours reach back to the visit an hour before, and to minute 1.
-		if l := rated(t, e, "9.9.9.9"); l != [4]int64{0, 2, 8, 0} {
+		if l := rated(t, e, "9.9.9.9"); l != [nLevels]int64{0, 2, 8} {
 			t.Fatalf("%s: attacker %v", when, l)
 		}
 		if l := rated(t, e, "20.0.1.1"); l[0] == 0 || l[1]+l[2]+l[3] > 0 {
@@ -82,7 +82,7 @@ func TestLevels(t *testing.T) {
 	if err := e.SetSettings(set); err != nil {
 		t.Fatal(err)
 	}
-	if l := rated(t, e, "9.9.9.9"); l != [4]int64{1, 1, 8, 0} {
+	if l := rated(t, e, "9.9.9.9"); l != [nLevels]int64{1, 1, 8} {
 		t.Fatalf("2 hours: %v", l)
 	}
 	set.SuspectHours = 24
@@ -95,7 +95,7 @@ func TestLevels(t *testing.T) {
 	check("after a restart")
 
 	// The chart and the list agree.
-	var sum [4]uint32
+	var sum [nLevels]uint32
 	from, to, _ := e.DataRange("")
 	for _, p := range e.Summarise("", from, to+60_000).Points {
 		n := uint32(0)
@@ -121,7 +121,7 @@ func TestLevels(t *testing.T) {
 	set = e.Settings()
 	set.TrustedIPs = []string{"9.9.9.9"}
 	e.SetSettings(set)
-	if l := rated(t, e, "9.9.9.9"); l[0] != 10 {
+	if l := rated(t, e, "9.9.9.9"); l[LevelWhitelisted] != 10 {
 		t.Fatal("trusted", l)
 	}
 	set.TrustedIPs = nil
@@ -201,7 +201,7 @@ func TestBlacklist(t *testing.T) {
 	}
 	// A file put in the folder by hand counts too.
 	os.WriteFile(filepath.Join(dir, ListFolder, "drop.csv"), []byte("ip,why\n8.8.4.4,spam\n"), 0o600)
-	e.checkLists()
+	e.checkLists(false)
 	if find() == nil {
 		t.Fatal("dropped file ignored")
 	}

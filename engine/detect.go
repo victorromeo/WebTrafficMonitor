@@ -73,7 +73,7 @@ type ipWin struct {
 // and old logs go through exactly the same steps.
 type detector struct {
 	set     Settings
-	trust   ipSet
+	trust   *trustSet
 	next    int64 // the next minute to close
 	first   int64
 	metrics []*metric
@@ -288,12 +288,17 @@ func num(v float64) string {
 func pct(a, b uint32) string { return fmt.Sprintf("%.0f%%", 100*float64(a)/float64(max(b, 1))) }
 
 // evidence names who and what made up a minute.
-func (e *Engine) evidence(m *Minute, key string) []string {
+func (e *Engine) evidence(m *Minute, key string, trust *trustSet) []string {
 	if m == nil {
 		return nil
 	}
 	t := newMaps(minKeys)
 	m.into(t)
+	for ip := range t.ips {
+		if trust.has(ip) {
+			delete(t.ips, ip)
+		}
+	}
 	var out []string
 	score := func(s *PathStat) uint32 { return s.Req }
 	word := "of requests"
@@ -386,12 +391,13 @@ var advice = map[string]string{
 // filling up: it can raise alerts early but never learns from the minute.
 func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 	m := s.minute(t)
+	q := d.trust.without(m) // measures leave whitelisted servers out
 	zT, rT := d.factors()
 	hit := map[string]bool{}
 	e.stepClients(s, d, t, m, hit, partial)
 
 	for _, x := range d.metrics {
-		v, known := value(m, x.key)
+		v, known := value(q, x.key)
 		exp, low, spread, top, ok := x.expect(t)
 		if x.key == "requests" && ok {
 			if m != nil {
@@ -405,7 +411,7 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 			sp := spread
 			if strings.HasSuffix(x.key, "_pct") { // small samples swing more
 				p := min(max(exp/100, 0.01), 0.99)
-				sp = max(sp, 100*math.Sqrt(p*(1-p)/float64(m.Req)))
+				sp = max(sp, 100*math.Sqrt(p*(1-p)/float64(max(q.Req, 1))))
 			}
 			if x.key == "requests" || x.key == "bytes" { // visitors come in lumps of several requests
 				lump := d.reqs / max(d.guests, 1)
@@ -427,7 +433,7 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 				}
 				hot = false
 			} else if hot {
-				if d.explained(m, x.key) {
+				if d.explained(q, x.key) {
 					continue // already reported as one client's doing
 				}
 				sev := "warning"
@@ -442,7 +448,7 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 				hit[x.key] = true
 				a := e.raise(s, d, x.key, t, Alert{Rules: []string{x.key}, Kind: x.kind, Metric: x.key, Severity: sev, Title: x.title, Detail: det, Peak: v, Expected: exp, Advice: advice[x.key]})
 				if a.Peak == v {
-					a.Evidence = e.evidence(m, x.key)
+					a.Evidence = e.evidence(q, x.key, d.trust)
 				}
 				if x.prevHot && !partial && a.Start == t*minuteMS {
 					a.Start = (t - 1) * minuteMS
@@ -504,7 +510,7 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 	e.stepRanges(s, d, t, m, hit, partial)
 
 	for i, r := range d.set.Rules {
-		v, known := value(m, r.Metric)
+		v, known := value(q, r.Metric)
 		if r.Metric == "bytes" {
 			v = math.Round(v*10) / 10
 		}
@@ -519,7 +525,7 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 		if d.ruleRun[i]++; d.ruleRun[i] >= r.Minutes {
 			k := fmt.Sprintf("rule:%d", i)
 			hit[k] = true
-			e.raise(s, d, k, t, Alert{Kind: "rule", Metric: r.Metric, Severity: r.Severity, Title: r.Name, Peak: v, Expected: r.Value, Evidence: e.evidence(m, r.Metric),
+			e.raise(s, d, k, t, Alert{Kind: "rule", Metric: r.Metric, Severity: r.Severity, Title: r.Name, Peak: v, Expected: r.Value, Evidence: e.evidence(q, r.Metric, d.trust),
 				Detail: fmt.Sprintf("Your rule %s %s %s held for %d min; latest value %s.", metricName(r.Metric), r.Op, num(r.Value), r.Minutes, num(v)),
 				Advice: "This is one of your own rules. Change it in Settings if it is too noisy."})
 		}
@@ -541,9 +547,9 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 			delete(d.open, k)
 		}
 	}
-	if m != nil && m.Uniq > 0 && d.open["requests"] == nil {
-		d.reqs += (float64(m.Req) - d.reqs) / 300
-		d.guests += (float64(m.Uniq) - d.guests) / 300
+	if q != nil && q.Uniq > 0 && d.open["requests"] == nil {
+		d.reqs += (float64(q.Req) - d.reqs) / 300
+		d.guests += (float64(q.Uniq) - d.guests) / 300
 	}
 	d.next = t + 1
 }
@@ -808,7 +814,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 	case "Unusual query":
 		a.Advice = "Compare these with what the page expects. Reject unknown parameters and wrong value types in the application."
 	case "Request flood":
-		a.Advice = "If you do not recognise this client, block it or turn on rate limiting. If you do, add it to trusted addresses."
+		a.Advice = "If you do not recognise this client, block it or turn on rate limiting. If you do, add it to the whitelist."
 	default:
 		a.Advice = "Block this address. Review the requests that were answered with success, because those reached your application."
 	}

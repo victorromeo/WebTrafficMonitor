@@ -30,7 +30,7 @@ import (
 	"webtrafficmonitor/web"
 )
 
-var version = "1.1.0"
+var version = "1.2.0"
 
 const usage = `Web Traffic Monitor: an offline monitor for web server logs.
 
@@ -312,6 +312,10 @@ func serve(args []string, isDemo bool) error {
 	}
 	if isDemo {
 		e.UseCountries(demo.Countries())
+		if err := e.Whitelist(demo.Whitelisted+" # our own security scanner", true); err != nil {
+			e.Close()
+			return err
+		}
 		if err := e.Blacklist(demo.Blacklisted+" # example entry of this demo", true); err != nil {
 			e.Close()
 			return err
@@ -452,7 +456,7 @@ func analyze(args []string) error {
 	format := fl.String("format", "", "log format, if it is not recognised")
 	fwd := fl.Bool("behind-proxy", false, "take the client address from X-Forwarded-For")
 	sens := fl.String("sensitivity", "medium", "low, medium or high")
-	data := fl.String("data", dataDir(), "folder that may hold a newer country database and blacklists")
+	data := fl.String("data", dataDir(), "folder that may hold a newer country database, the whitelist and blacklists")
 	fail := fl.String("fail-on", "", "exit with status 2 if there are alerts at least this severe: info (risk), warning (issue) or critical")
 	if err := fl.Parse(args); err != nil {
 		return err
@@ -486,6 +490,9 @@ func analyze(args []string) error {
 	defer e.Close()
 	set := e.Settings()
 	set.Sensitivity, set.RetentionDays = *sens, 3650
+	if set.TrustedIPs, set.Blacklist, err = engine.ReadLists(*data); err != nil {
+		return fmt.Errorf("reading the whitelist and blacklist: %w", err)
+	}
 	if err := e.SetSettings(set); err != nil {
 		return err
 	}
@@ -538,13 +545,13 @@ func report(geoInfo engine.CountryInfo, res engine.ImportResult, s engine.Summar
 		p("Responses   %.0f ms median, %.0f ms 95th percentile", t.P50, t.P95)
 	}
 	p("Suspicious  %d attack requests, %d otherwise unusual", t.Attack, t.Odd)
-	var lv [4]int
+	var lv [5]int
 	for _, x := range s.Points {
 		for i, n := range x.Risk {
 			lv[i] += int(n)
 		}
 	}
-	p("Rating      %d OK, %d potentially suspicious, %d suspicious, %d blacklisted", lv[0], lv[1], lv[2], lv[3])
+	p("Rating      %d OK, %d potentially suspicious, %d suspicious, %d blacklisted, %d whitelisted", lv[0], lv[1], lv[2], lv[3], lv[4])
 	p("\nAlerts (%d)", len(al))
 	for i := len(al) - 1; i >= 0; i-- {
 		a := al[i]

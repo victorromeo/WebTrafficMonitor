@@ -64,9 +64,9 @@ func Handler(e *engine.Engine, o Options) http.Handler {
 	m.HandleFunc("GET /api/configs", s.configs)
 	m.HandleFunc("POST /api/configs", s.configs)
 	m.HandleFunc("POST /api/countries", s.countries)
-	m.HandleFunc("GET /api/blacklist", s.blacklist)
-	m.HandleFunc("POST /api/blacklist", s.blacklist)
-	m.HandleFunc("POST /api/blacklist/file", s.blacklistFile)
+	m.HandleFunc("GET /api/lists", s.lists)
+	m.HandleFunc("POST /api/lists", s.lists)
+	m.HandleFunc("POST /api/lists/file", s.listFile)
 	return s.guard(m)
 }
 
@@ -357,10 +357,13 @@ func (s *server) ack(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) settings(w http.ResponseWriter, r *http.Request) {
 	x := s.e.Settings()
-	x.Rules, x.TrustedIPs, x.Stack, x.Tuning = nil, nil, nil, nil // lists are replaced, not merged
-	kept := x                                                     // some lists are changed on a page of their own
+	x.Rules, x.Stack, x.Tuning = nil, nil, nil // lists are replaced, not merged
+	kept := x                                  // some lists are changed on a page of their own
+	// Decoding writes into the slices it is given, and these are the live ones.
+	x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs = nil, nil, nil, nil, nil
+	x.Dismissed = slices.Clone(x.Dismissed)
 	if body(w, r, &x) {
-		x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist = kept.ConfigPaths, kept.AppPaths, kept.OwnPrograms, kept.Blacklist
+		x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs = kept.ConfigPaths, kept.AppPaths, kept.OwnPrograms, kept.Blacklist, kept.TrustedIPs
 		err := s.e.SetSettings(x)
 		reply(w, s.e.Settings(), err)
 	}
@@ -444,30 +447,31 @@ func (s *server) countries(w http.ResponseWriter, r *http.Request) {
 	reply(w, c, err)
 }
 
-// blacklist shows and edits the addresses the user does not want to see.
-func (s *server) blacklist(w http.ResponseWriter, r *http.Request) {
+// lists shows and edits the whitelist and the blacklist.
+func (s *server) lists(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if r.Method != http.MethodGet {
-		var q struct{ Action, Entry string }
+		var q struct{ List, Action, Entry string }
 		if !body(w, r, &q) {
 			return
 		}
-		switch q.Action {
-		case "add":
-			err = s.e.Blacklist(q.Entry, true)
-		case "remove":
-			err = s.e.Blacklist(q.Entry, false)
-		case "removeFile":
+		switch {
+		case q.Action == "removeFile":
 			err = s.e.RemoveList(q.Entry)
-		default:
+		case q.Action != "add" && q.Action != "remove":
 			err = errors.New("unknown action")
+		case q.List == "white":
+			err = s.e.Whitelist(q.Entry, q.Action == "add")
+		case q.List == "black":
+			err = s.e.Blacklist(q.Entry, q.Action == "add")
+		default:
+			err = errors.New("unknown list")
 		}
 	}
-	own, files := s.e.Lists()
-	reply(w, map[string]any{"own": append([]string{}, own...), "files": files}, err)
+	reply(w, s.e.Lists(), err)
 }
 
-func (s *server) blacklistFile(w http.ResponseWriter, r *http.Request) {
+func (s *server) listFile(w http.ResponseWriter, r *http.Request) {
 	l, err := s.e.AddList(r.URL.Query().Get("file"), http.MaxBytesReader(w, r.Body, 256<<20))
 	reply(w, l, err)
 }

@@ -34,7 +34,7 @@ type Settings struct {
 	Stack         []string          `json:"stack"`         // technologies the user says are in use
 	RangeClients  int               `json:"rangeClients"`  // addresses from one network range in 10 minutes
 	DropAlerts    bool              `json:"dropAlerts"`
-	TrustedIPs    []string          `json:"trustedIPs"`
+	TrustedIPs    []string          `json:"trustedIPs"` // the whitelist: address or range, then optionally # and a note
 	Rules         []Rule            `json:"rules"`
 	RetentionDays int               `json:"retentionDays"`
 	Dismissed     []string          `json:"dismissed"`    // recommendation ids
@@ -70,17 +70,13 @@ func (s *Settings) Validate() error {
 			return fmt.Errorf("%s must be between %d and %d", x.n, x.a, x.b)
 		}
 	}
-	ips := []string{}
-	for _, t := range s.TrustedIPs {
-		if t = strings.TrimSpace(t); t == "" {
-			continue
-		}
-		if _, err := parsePrefix(t); err != nil {
-			return fmt.Errorf("%q is not an IP address or range", t)
-		}
-		ips = append(ips, t)
+	var err error
+	if s.TrustedIPs, err = cleanEntries("whitelist", s.TrustedIPs); err != nil {
+		return err
 	}
-	s.TrustedIPs = ips
+	if s.Blacklist, err = cleanEntries("blacklist", s.Blacklist); err != nil {
+		return err
+	}
 	if s.Stack == nil {
 		s.Stack = []string{}
 	}
@@ -92,18 +88,6 @@ func (s *Settings) Validate() error {
 	if err := s.checkTuning(); err != nil {
 		return err
 	}
-	black := []string{}
-	for _, x := range s.Blacklist {
-		if x = strings.TrimSpace(x); x == "" {
-			continue
-		}
-		a, _, _ := strings.Cut(x, "#")
-		if _, _, ok := parseSpan(strings.TrimSpace(a)); !ok {
-			return fmt.Errorf("blacklist: %q is not an address or range", a)
-		}
-		black = append(black, x)
-	}
-	s.Blacklist = black
 	if s.Rules == nil {
 		s.Rules = []Rule{}
 	}
@@ -164,16 +148,6 @@ func parsePrefix(s string) (netip.Prefix, error) {
 
 type ipSet []netip.Prefix
 
-func (s *Settings) trusted() ipSet {
-	var o ipSet
-	for _, t := range s.TrustedIPs {
-		if p, err := parsePrefix(t); err == nil {
-			o = append(o, p)
-		}
-	}
-	return o
-}
-
 func (s ipSet) has(ip string) bool {
 	if len(s) == 0 {
 		return false
@@ -182,6 +156,7 @@ func (s ipSet) has(ip string) bool {
 	if err != nil {
 		return false
 	}
+	a = a.Unmap()
 	for _, p := range s {
 		if p.Contains(a) {
 			return true

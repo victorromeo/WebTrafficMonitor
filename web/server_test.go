@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -100,5 +101,51 @@ func TestImportAndCSV(t *testing.T) {
 	b, _ := io.ReadAll(x.Body)
 	if !strings.Contains(string(b), ",'=cmd(),") {
 		t.Fatalf("formula was not defused: %s", b)
+	}
+}
+
+func TestLists(t *testing.T) {
+	e, err := engine.Open(t.TempDir(), nil, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	h := Handler(e, Options{})
+	send := func(method, path, body string) (int, string) {
+		r := httptest.NewRequest(method, "http://localhost"+path, strings.NewReader(body))
+		r.Header.Set("X-WTM", "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code, w.Body.String()
+	}
+	for _, c := range []struct {
+		body string
+		want int
+	}{
+		{`{"list":"white","action":"add","entry":"10.0.0.5 # scanner"}`, 200},
+		{`{"list":"black","action":"add","entry":"203.0.113.0/24"}`, 200},
+		{`{"list":"black","action":"add","entry":"10.0.0.5"}`, 400},
+		{`{"list":"white","action":"add","entry":"nonsense"}`, 400},
+		{`{"list":"grey","action":"add","entry":"10.0.0.6"}`, 400},
+		{`{"list":"white","action":"burn","entry":"10.0.0.6"}`, 400},
+		{`{"list":"black","action":"removeFile","entry":"../settings.json"}`, 400},
+		{`{"list":"black","action":"remove","entry":"203.0.113.0/24"}`, 200},
+	} {
+		if n, b := send("POST", "/api/lists", c.body); n != c.want {
+			t.Errorf("%s: %d %s", c.body, n, b)
+		}
+	}
+	// Saving settings from a page that was opened earlier must not undo them.
+	s := e.Settings()
+	s.TrustedIPs, s.Blacklist = []string{"6.6.6.6"}, []string{"7.7.7.7"}
+	b, _ := json.Marshal(s)
+	if n, x := send("POST", "/api/settings", string(b)); n != 200 {
+		t.Fatal(n, x)
+	}
+	if s = e.Settings(); len(s.TrustedIPs) != 1 || s.TrustedIPs[0] != "10.0.0.5 # scanner" || len(s.Blacklist) != 0 {
+		t.Errorf("%v %v", s.TrustedIPs, s.Blacklist)
+	}
+	if n, x := send("GET", "/api/lists", ""); n != 200 || strings.Count(x, `"list-changed"`) != 3 {
+		t.Error(n, x)
 	}
 }

@@ -97,6 +97,9 @@ type Engine struct {
 	cfg        configs
 	black      atomic.Pointer[blacklist]
 	blackMu    sync.Mutex
+	saveMu     sync.Mutex // held while settings.json is written
+	white      *trustSet  // of the current settings
+	recorded   recorded
 	blackStamp string
 	sealer     *sealing
 	suspects   map[string][]mark // by address
@@ -119,6 +122,7 @@ type checkpoint struct {
 	Sources []*Source
 	Acks    []string
 	Chain   chainHead // last record of the configuration history
+	Lists   recorded
 }
 
 // Open loads (or creates) a data directory. onAlert is called for new
@@ -145,7 +149,8 @@ func Open(dir string, onAlert func(*Alert), warn func(string)) (*Engine, error) 
 	}
 	e.sealer = e.sealing()
 	e.reloadCountries()
-	e.reloadLists()
+	e.reloadLists(false)
+	e.white = e.set.trusted()
 	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -156,7 +161,7 @@ func Open(dir string, onAlert func(*Alert), warn func(string)) (*Engine, error) 
 			return nil, fmt.Errorf("state.json: %w", err)
 		}
 		e.sources = c.Sources
-		e.chainHead = c.Chain
+		e.chainHead, e.recorded = c.Chain, c.Lists
 		for _, a := range c.Acks {
 			e.acks[a] = true
 		}
@@ -176,6 +181,7 @@ func Open(dir string, onAlert func(*Alert), warn func(string)) (*Engine, error) 
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ChainName, err)
 	}
+	e.noteLists(true) // whatever differs now was changed while we were away
 	e.bg.Add(2)
 	go e.housekeeping()
 	go e.watchConfigs()
@@ -190,7 +196,7 @@ func (e *Engine) rollPath(s *Source, h int64) string {
 	return filepath.Join(e.srcDir(s), fmt.Sprintf("%d.roll", h))
 }
 
-const rollVersion = 2
+const rollVersion = 3
 
 type rollup struct {
 	Version int
@@ -411,6 +417,7 @@ func (e *Engine) seal(s *Source, h *Hour) {
 
 // add stores one record. The caller holds the lock.
 func (e *Engine) add(s *Source, r *parse.Record, agent string) {
+	white := e.white.has(r.IP)
 	if r.Threat&parse.Probe != 0 && s.Stack.habitual(r) {
 		r.Threat &^= parse.Probe
 	}
@@ -429,6 +436,10 @@ func (e *Engine) add(s *Source, r *parse.Record, agent string) {
 	if r.Asked = s.Stack.check(r, e.set.Stack); r.Asked != "" {
 		r.Threat |= parse.Alien
 		r.Note = strings.TrimPrefix(r.Note+"; asks for "+r.Asked+", which this site does not use", "; ")
+	}
+	if white && r.Change != "" { // not a reason to look at anyone else
+		r.Threat &^= parse.Shift | parse.Pair
+		r.Change = ""
 	}
 	h := e.hourFor(s, r.Time/hourMS)
 	e.set.spare(r)
@@ -458,7 +469,7 @@ func (e *Engine) Checkpoint() error {
 	e.ckMu.Lock()
 	defer e.ckMu.Unlock()
 	e.mu.Lock()
-	c := checkpoint{Version: 1, Acks: []string{}, Chain: e.chainHead}
+	c := checkpoint{Version: 1, Acks: []string{}, Chain: e.chainHead, Lists: e.recorded}
 	for a := range e.acks {
 		c.Acks = append(c.Acks, a)
 	}
@@ -531,7 +542,7 @@ func (e *Engine) housekeeping() {
 		e.detectLive()
 		if n%10 == 0 {
 			e.reloadCountries()
-			e.checkLists()
+			e.checkLists(n%60 == 0)
 			if err := e.Checkpoint(); err != nil {
 				e.Warn("could not save progress: " + err.Error())
 			}
@@ -582,20 +593,37 @@ func (e *Engine) saveSettings(s Settings) error {
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	b, _ := json.MarshalIndent(&s, "", "  ")
-	if err := atomicWrite(filepath.Join(e.dir, "settings.json"), func(f *os.File) error { _, err := f.Write(b); return err }); err != nil {
+	e.saveMu.Lock()
+	theirs := e.foreign()
+	if err := e.writeSettings(s); err != nil {
+		e.saveMu.Unlock()
 		return err
 	}
 	e.mu.Lock()
-	e.set = s
+	lists := listHash(e.set.TrustedIPs) != listHash(s.TrustedIPs) || listHash(e.set.Blacklist) != listHash(s.Blacklist)
+	e.set, e.white = s, s.trusted()
 	e.mu.Unlock()
 	if b := e.black.Load(); b != nil {
 		e.black.Store(&blacklist{manualSet(s.Blacklist), b.lists})
+	}
+	e.saveMu.Unlock()
+	if len(theirs) > 0 {
+		e.cfg.scan.Lock()
+		e.record(theirs)
+		e.cfg.scan.Unlock()
+	}
+	if lists {
+		e.noteLists(false)
 	}
 	e.cfg.mu.Lock()
 	e.cfg.alerts = configAlerts(e.cfg.recs, &s)
 	e.cfg.mu.Unlock()
 	return nil
+}
+
+func (e *Engine) writeSettings(s Settings) error {
+	b, _ := json.MarshalIndent(&s, "", "  ")
+	return atomicWrite(filepath.Join(e.dir, "settings.json"), func(f *os.File) error { _, err := f.Write(b); return err })
 }
 
 func (e *Engine) find(id string) *Source {

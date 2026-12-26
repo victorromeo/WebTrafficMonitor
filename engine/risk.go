@@ -13,6 +13,8 @@ const (
 	LevelPotential   // looks ordinary, but its address also sent suspicious traffic
 	LevelSuspicious  // matched a detection itself, or was part of an attack
 	LevelBlacklisted // its address is on a blacklist
+	LevelWhitelisted // its address is on the whitelist, so it is ignored
+	nLevels
 )
 
 // SeverityNames are the words shown for the severities.
@@ -89,7 +91,7 @@ type sealing struct {
 }
 
 func (e *Engine) sealing() *sealing {
-	return &sealing{e.country, func(ip string) bool { return e.suspects[ip] != nil || e.black.Load().find(ip) != "" }}
+	return &sealing{e.country, func(ip string) bool { return e.suspects[ip] != nil || e.black.Load().find(ip) != "" || e.white.has(ip) }}
 }
 
 type charge struct {
@@ -107,7 +109,7 @@ type person struct {
 // rater rates requests. It is built for one query, with the lock held.
 type rater struct {
 	e      *Engine
-	trust  ipSet
+	trust  *trustSet
 	mask   parse.Threat
 	reach  int64 // hours
 	direct map[string][]charge
@@ -174,7 +176,7 @@ func (r *rater) level(ip string, what parse.Threat, at int64) int {
 	p := r.who(ip)
 	switch {
 	case p.trusted:
-		return LevelOK
+		return LevelWhitelisted
 	case p.black != "":
 		return LevelBlacklisted
 	case what&r.mask != 0:
@@ -211,7 +213,7 @@ func (r *rater) worst(s *IPStat, ip string, from, to int64) int {
 	p := r.who(ip)
 	switch {
 	case p.trusted:
-		return LevelOK
+		return LevelWhitelisted
 	case p.black != "":
 		return LevelBlacklisted
 	case threatBits(s)&r.mask != 0:
@@ -229,7 +231,7 @@ func (r *rater) worst(s *IPStat, ip string, from, to int64) int {
 }
 
 // split divides what one address did in a short period over the levels.
-func (r *rater) split(row *IPRow, from, to int64, out *[4]uint32) {
+func (r *rater) split(row *IPRow, from, to int64, out *[nLevels]uint32) {
 	l := r.level(row.K, 0, from)
 	if to-from > minuteMS && l == LevelPotential {
 		for _, c := range r.who(row.K).charges {
@@ -240,11 +242,9 @@ func (r *rater) split(row *IPRow, from, to int64, out *[4]uint32) {
 	}
 	if l == LevelOK || l == LevelPotential {
 		n := uint32(0)
-		if !r.who(row.K).trusted {
-			for i, t := range parse.ThreatNames {
-				if t.T&r.mask != 0 {
-					n += row.Threat[i]
-				}
+		for i, t := range parse.ThreatNames {
+			if t.T&r.mask != 0 {
+				n += row.Threat[i]
 			}
 		}
 		n = min(n, row.Req)
@@ -258,13 +258,13 @@ func (r *rater) split(row *IPRow, from, to int64, out *[4]uint32) {
 // risks adds the levels of [f, t) in minutes to the points of a summary.
 func (r *rater) risks(s *Source, f, t, step int64, pts []Point) {
 	part := func(at, end int64, req uint32, rows []IPRow) {
-		var x [4]uint32
+		var x [nLevels]uint32
 		for i := range rows {
 			r.split(&rows[i], at*minuteMS, end*minuteMS, &x)
 		}
 		p := &pts[(at-f)/step]
 		rest := req
-		for i := LevelPotential; i <= LevelBlacklisted; i++ {
+		for i := LevelPotential; i < nLevels; i++ {
 			n := min(x[i], rest)
 			p.Risk[i] += n
 			rest -= n

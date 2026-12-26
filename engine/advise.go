@@ -96,7 +96,10 @@ func (e *Engine) facts(s *Source, from, to int64) *facts {
 		f.busyMinute = per[len(per)*99/100]
 	}
 	s.gather(f.m, from/minuteMS, to/minuteMS+1)
-	for _, x := range f.m.ips {
+	for ip, x := range f.m.ips {
+		if e.white.has(ip) {
+			continue
+		}
 		for i, v := range x.Threat {
 			f.threat[i] += v
 		}
@@ -279,7 +282,7 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 		want := roundUp(float64(set.FloodPerMin) * 2)
 		add(f, Advice{ID: fmt.Sprintf("flood-%d", want), Area: "monitor", Priority: "medium", Title: fmt.Sprintf("Raise the flood limit to %d requests a minute", want),
 			Why:   fmt.Sprintf("%d flood alerts were about clients that did nothing else suspicious. Too many false alarms hide real ones.", floods),
-			How:   "This changes the monitor's own setting. If you know these clients, add them to trusted addresses instead.",
+			How:   "This changes the monitor's own setting. If you know these clients, add them to the whitelist instead.",
 			Apply: map[string]any{"floodPerMin": want}, ApplyTo: "Flood limit"})
 	}
 	if float64(spikes)/days >= 12 && set.Sensitivity != "low" {
@@ -333,11 +336,11 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 	for _, a := range f.alerts {
 		ip, err := netip.ParseAddr(a.Client)
 		if err == nil && (ip.IsPrivate() || ip.IsLoopback()) && !slices.Contains(proxies, a.Client) {
-			add(f, Advice{ID: "trust-" + ip.String(), Area: "monitor", Priority: "low", Title: "Trust " + ip.String() + ", if it is yours",
+			add(f, Advice{ID: "trust-" + ip.String(), Area: "monitor", Priority: "low", Title: "Whitelist " + ip.String() + ", if it is yours",
 				Why:     "this address is inside your own network and raised \"" + a.Title + "\". It may be your own scanner, monitoring or backup.",
-				How:     "Trusted addresses are still counted as traffic, but never raise client alerts.",
+				How:     "Requests from whitelisted servers stay visible in the log but raise no alerts.",
 				Caution: "Find out what it is first. A hacked machine inside your network looks the same.",
-				Apply:   map[string]any{"addTrusted": ip.String()}, ApplyTo: "Trusted addresses"})
+				Apply:   map[string]any{"addTrusted": ip.String()}, ApplyTo: "Lists"})
 			break
 		}
 	}
@@ -715,7 +718,7 @@ func (e *Engine) ApplyAdvice(id string, hook bool) error {
 			case "addRule":
 				s.Rules = append(s.Rules, v.(Rule))
 			case "addTrusted":
-				s.TrustedIPs = append(s.TrustedIPs, v.(string))
+				s.TrustedIPs = append(s.TrustedIPs, v.(string)+" # from a recommendation")
 			}
 		}
 		return e.SetSettings(s)

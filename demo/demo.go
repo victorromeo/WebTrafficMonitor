@@ -61,6 +61,9 @@ func Countries() *geo.DB {
 	return d
 }
 
+// Whitelisted is an address the demo puts on the whitelist.
+const Whitelisted = "198.51.100.10"
+
 // Blacklisted is an address the demo puts on the blacklist.
 const Blacklisted = "198.51.100.66"
 
@@ -266,6 +269,12 @@ var incidents = []incident{
 	}},
 	{12 * time.Hour, 4 * time.Minute, func(g *gen, t time.Time, m int) bool { // known from the demo's blacklist
 		g.put(t.Add(14*time.Second), visitor{Blacklisted, agents[1]}, req{uri: []string{"/", "/search?q=map", "/product?id=12", "/blog/boot-care"}[m]})
+		return true
+	}},
+	{9 * time.Hour, 5 * time.Minute, func(g *gen, t time.Time, m int) bool { // the owner's own scanner, whitelisted
+		every(g, 30, func(i int, at time.Duration) {
+			g.put(t.Add(at), visitor{Whitelisted, "Mozilla/5.0 (compatible; own-security-scan)"}, req{uri: []string{"/.env", "/product?id=1%27%20OR%201=1--", "/backup.zip", "/login.jsp", "/../../etc/passwd"}[i%5], status: 404, bytes: 150})
+		})
 		return true
 	}},
 	{6 * time.Hour, 10 * time.Minute, func(g *gen, t time.Time, m int) bool { // two unrelated addresses, one actor

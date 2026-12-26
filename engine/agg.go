@@ -31,6 +31,7 @@ const (
 // IPStat is what one client did in a period.
 type IPStat struct {
 	Req, E4, N404, E5, Login uint32
+	NonGet                   uint32
 	Bytes                    int64
 	Threat                   [nThreat]uint32
 	AttackOK                 uint32 // attack requests answered with 2xx
@@ -59,6 +60,7 @@ func (s *IPStat) merge(o *IPStat) {
 	s.N404 += o.N404
 	s.E5 += o.E5
 	s.Login += o.Login
+	s.NonGet += o.NonGet
 	s.Bytes += o.Bytes
 	for i := range s.Threat {
 		s.Threat[i] += o.Threat[i]
@@ -275,6 +277,9 @@ func (m *maps) add(r *parse.Record, agent string) {
 		if r.Status == 404 {
 			s.N404++
 		}
+	}
+	if r.Method != "GET" {
+		s.NonGet++
 	}
 	if r.Threat&parse.Login != 0 {
 		s.Login++

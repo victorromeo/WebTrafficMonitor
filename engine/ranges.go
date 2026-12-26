@@ -147,16 +147,17 @@ func (e *Engine) stepRanges(s *Source, d *detector, t int64, m *Minute, hit map[
 	}
 	need := max(d.set.RangeClients, int(typ)*3)
 	wide := map[string]bool{}
+	quiet := d.trust.quietNets(m)
 	for _, r := range nets {
 		w := d.nets[r.K]
 		if w == nil {
 			w = &netWin{since: t}
 			d.nets[r.K] = w
 		}
-		w.at[t%netWindow], w.st[t%netWindow], w.last = t, r.NetStat, t
+		w.at[t%netWindow], w.st[t%netWindow], w.last = t, r.NetStat.minus(quiet[r.K]), t
 		n, req, bad := w.sum(t)
 		c := cidr(r.K)
-		if first, err := netip.ParsePrefix(c); err != nil || d.trust.has(first.Addr().String()) {
+		if first, err := netip.ParsePrefix(c); err != nil || d.trust.covers(first) {
 			continue
 		}
 		hostile := bad >= 20 && bad*10 >= req*3

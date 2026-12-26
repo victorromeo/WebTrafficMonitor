@@ -33,18 +33,19 @@ const ChainName = "config-chain.jsonl"
 // ConfigRecord is one line of the history. Hash must stay the last field:
 // it is the SHA-256 of the line without that field.
 type ConfigRecord struct {
-	Seq    int64     `json:"seq"`
-	Time   string    `json:"time"`  // RFC 3339, UTC
-	Event  string    `json:"event"` // watch, watch-app, baseline, changed, permissions, added, removed, unreadable, unwatch, unwatch-app, tampered
-	Path   string    `json:"path"`
-	SHA256 string    `json:"sha256,omitempty"`
-	Size   int64     `json:"size"`
-	Mode   string    `json:"mode,omitempty"`
-	Was    string    `json:"was,omitempty"` // the earlier hash, or the earlier permissions
-	Note   string    `json:"note,omitempty"`
-	Asm    *asm.Info `json:"asm,omitempty"` // for program files
-	Prev   string    `json:"prev"`
-	Hash   string    `json:"hash"`
+	Seq     int64     `json:"seq"`
+	Time    string    `json:"time"`  // RFC 3339, UTC
+	Event   string    `json:"event"` // watch, watch-app, baseline, changed, permissions, added, removed, unreadable, unwatch, unwatch-app, tampered, list, list-changed, list-removed, list-restored
+	Path    string    `json:"path"`
+	SHA256  string    `json:"sha256,omitempty"`
+	Size    int64     `json:"size"`
+	Mode    string    `json:"mode,omitempty"`
+	Was     string    `json:"was,omitempty"` // the earlier hash, or the earlier permissions
+	Note    string    `json:"note,omitempty"`
+	Asm     *asm.Info `json:"asm,omitempty"`     // for program files
+	Outside bool      `json:"outside,omitempty"` // for lists: not changed through the monitor
+	Prev    string    `json:"prev"`
+	Hash    string    `json:"hash"`
 }
 
 func (r *ConfigRecord) at() int64 {
@@ -138,9 +139,10 @@ type configs struct {
 	recs    []ConfigRecord
 	rep     ChainReport
 	files   map[string]*fileState
-	specs   map[watched]bool  // what the history says is being watched
-	cache   map[string]cached // program files that were read lately
-	stat    string            // of the history file, as we left it
+	specs   map[watched]bool     // what the history says is being watched
+	lists   map[string]listState // whitelist and blacklists, by path
+	cache   map[string]cached    // program files that were read lately
+	stat    string               // of the history file, as we left it
 	problem string
 	checked int64
 	kick    chan struct{}
@@ -171,6 +173,12 @@ func (c *configs) apply(r *ConfigRecord) {
 		}
 		return
 	case "tampered":
+		return
+	case "list-removed":
+		delete(c.lists, r.Path)
+		return
+	case "list", "list-changed", "list-restored":
+		c.lists[r.Path] = listState{r.SHA256, r.Size, r.Seq, r.Time}
 		return
 	}
 	f := c.files[r.Path]
@@ -220,6 +228,7 @@ func (e *Engine) loadChain() error {
 	}
 	c.stat = fileStamp(e.chainPath())
 	c.files, c.specs = map[string]*fileState{}, map[watched]bool{}
+	c.lists = map[string]listState{}
 	for i := range c.recs {
 		c.apply(&c.recs[i])
 	}
@@ -503,6 +512,7 @@ func (w watched) covers(p string) bool {
 
 // ScanConfigs compares every watched file with the history now.
 func (e *Engine) ScanConfigs() {
+	e.guardLists()
 	c := &e.cfg
 	set := e.Settings()
 	var specs []watched
@@ -626,6 +636,11 @@ func configAlerts(recs []ConfigRecord, set *Settings) []Alert {
 		tampered := false
 		if a, ok := programAlert(recs[i:], own); ok && set.tune(&a) {
 			out = append(out, a)
+		}
+		for k := i; k < len(recs) && recs[k].Time == recs[i].Time; k++ {
+			if a, ok := listAlert(&recs[k]); ok && set.tune(&a) {
+				out = append(out, a)
+			}
 		}
 		for ; j < len(recs) && recs[j].Time == recs[i].Time; j++ {
 			switch recs[j].Event {

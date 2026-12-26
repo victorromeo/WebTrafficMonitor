@@ -72,12 +72,30 @@ Every request, live or past, has a rating with its own colour and symbol:
 | Potentially suspicious, orange outline | Ordinary by itself, but the same address sent suspicious traffic within 24 hours of it (adjustable) |
 | Suspicious, solid orange | The request itself stands out, or it was part of the activity behind an alert |
 | Blacklisted, red | The address is on your blacklist |
+| Whitelisted, green shield | The address is on your whitelist |
 
-Trusted addresses are always OK. A rating is about the address, and offices, schools and mobile networks share addresses, so "potentially suspicious" is a hint, not a verdict.
+A rating is about the address, and offices, schools and mobile networks share addresses, so "potentially suspicious" is a hint, not a verdict.
 
-## Blacklist
+## Whitelist and blacklist
 
-Add addresses and ranges under **Settings**, or from an alert or request. You can also load list files: one address, range (`a - b`) or CIDR block on each line, with `#` or `;` comments. Files copied into the `blacklists` folder inside the data folder are picked up within seconds, so a scheduled copy keeps them current. The monitor marks and reports these visitors but does not block them; Recommendations has the lines for your web server.
+Manage both under **Lists**: add, edit and remove addresses, ranges (`a - b`) and CIDR blocks, each with a note. Alerts and requests also have buttons for it.
+
+**Whitelist:** for servers you trust, such as your own security scanner. Their requests stay in the log, marked as whitelisted, but raise no alerts and count in no measure, spike or recommendation about threats. There is one exception: if a whitelisted server was actually given a sensitive file, such as `/.env`, you are still told, because anyone else can fetch it too. Whitelisting also applies to stored history, and removing an entry brings its alerts back.
+
+**Both lists:** if an address is on both, the narrower entry wins and the blacklist wins a tie. Your whitelist always wins over list files.
+
+**Change history:** every change to a list adds a hash-chained record and an alert.
+
+| Change | What happens |
+|---|---|
+| Made in the app | Recorded, reported as a risk |
+| `settings.json` edited while the monitor runs | Critical alert, and your entries are put back |
+| `settings.json` edited while the monitor is off | Critical alert at the next start; the edited list is in use |
+| A list file changed, added or removed | Recorded and reported; an issue if it was removed or lost more than half its entries |
+
+Someone who can write to the data folder could replace the whole history. Keep a copy of the latest record hash elsewhere if that matters to you.
+
+**Blacklist:** besides your own entries, you can load list files: one address, range (`a - b`) or CIDR block on each line, with `#` or `;` comments. Files copied into the `blacklists` folder inside the data folder are picked up within seconds, so a scheduled copy keeps them current. The monitor marks and reports these visitors but does not block them; Recommendations has the lines for your web server.
 
 ## Countries
 
@@ -129,3 +147,7 @@ Needs Go 1.24 or later, and no network access.
     go build -o wtm .
 
 Third-party data in the program is listed in `THIRD-PARTY.md`.
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE). Bundled third-party data has its own terms, see [THIRD-PARTY.md](THIRD-PARTY.md).

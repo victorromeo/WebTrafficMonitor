@@ -180,3 +180,14 @@ td.marked .bar { grid-column: 2; }
 .rule.found { background: var(--wash); border-radius: 8px; }
 @media (max-width: 800px) { .rule { grid-template-columns: 24px minmax(0, 1fr); } .rule .knobs { grid-column: 2; } }
 .lv1 .tag.bad, .lv2 .tag.bad { background: var(--orange-wash); color: var(--orange-ink); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--orange) 45%, transparent); }
+.l4 { fill: color-mix(in srgb, var(--good) 45%, var(--surface)); background: color-mix(in srgb, var(--good) 45%, var(--surface)); }
+.tip .r i.l4 { height: 10px; }
+.lv4 > td:first-child { box-shadow: inset 4px 0 color-mix(in srgb, var(--good) 45%, var(--surface)); }
+.listcard { border-top: 4px solid var(--good); } .listcard.blacklist { border-top-color: var(--critical); }
+.listcard .head svg, .entries svg { width: 16px; height: 16px; flex: none; }
+.lists { margin-bottom: 12px; align-items: start; }
+.entries { margin-top: 12px; }
+.entries .grow > span { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+.entries .place { margin-bottom: 0; }
+.grow1 { flex: 1; }
+.lists ~ .card table { min-width: 860px; }

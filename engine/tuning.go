@@ -79,6 +79,7 @@ var Catalog = []RuleInfo{
 	{ID: "config", Group: "Files on the server", Name: "Configuration file changed", About: "A watched file changed, appeared or disappeared.", Usual: "Issue, critical if everyone can write to it"},
 	{ID: "unsigned", Group: "Files on the server", Name: "Unsigned assembly", About: "A program file without any signature.", Usual: "Risk on the first check, issue when new, critical when it replaces a signed file"},
 	{ID: "altered", Group: "Files on the server", Name: "Assembly altered after signing", About: "The signature no longer matches the file.", Usual: "Critical"},
+	{ID: "lists", Group: "Files on the server", Name: "Whitelist or blacklist changed", About: "An entry or list file was added, changed or removed.", Usual: "Risk, critical when your entries were changed outside the monitor"},
 	{ID: "history", Group: "Files on the server", Name: "Change history altered", About: "The hash chain is broken.", Usual: "Critical"},
 }
 

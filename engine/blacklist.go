@@ -3,6 +3,8 @@ package engine
 import (
 	"bufio"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +41,7 @@ type BlackList struct {
 	Entries int    `json:"entries"`
 	Skipped int    `json:"skipped"`
 	Problem string `json:"problem"`
+	SHA256  string `json:"sha256"`
 }
 
 func last(p netip.Prefix) netip.Addr {
@@ -177,11 +180,21 @@ func (e *Engine) listStamp() string {
 	return b.String()
 }
 
+// listsDiffer compares content, for edits that kept the size and the date.
+func (e *Engine) listsDiffer(b *blackSet) bool {
+	for _, i := range b.info {
+		if l := lookAt(filepath.Join(e.dir, ListFolder, i.Name), 1<<30); l.err == nil && l.sha != i.SHA256 {
+			return true
+		}
+	}
+	return false
+}
+
 // reloadLists reads the folder again if anything in it changed, and reports
 // whether it did.
-func (e *Engine) reloadLists() bool {
+func (e *Engine) reloadLists(deep bool) bool {
 	st := e.listStamp()
-	if cur := e.black.Load(); cur != nil && cur.lists != nil && st == e.blackStamp {
+	if cur := e.black.Load(); cur != nil && cur.lists != nil && st == e.blackStamp && !(deep && e.listsDiffer(cur.lists)) {
 		return false
 	}
 	e.blackStamp = st
@@ -196,7 +209,12 @@ func (e *Engine) reloadLists() bool {
 		if err == nil {
 			id := uint16(len(b.names))
 			b.names = append(b.names, f.Name())
-			i.Entries, i.Skipped, err = readList(r, func(lo, hi netip.Addr) { b.ranges = append(b.ranges, span4{lo, hi, id}) })
+			h := sha256.New()
+			t := io.TeeReader(r, h)
+			i.Entries, i.Skipped, err = readList(t, func(lo, hi netip.Addr) { b.ranges = append(b.ranges, span4{lo, hi, id}) })
+			if _, er := io.Copy(io.Discard, t); er == nil {
+				i.SHA256 = hex.EncodeToString(h.Sum(nil))
+			}
 			r.Close()
 		}
 		if err != nil {
@@ -217,31 +235,6 @@ func (e *Engine) reexamine() {
 		e.detectAll(s)
 	}
 	e.publish()
-}
-
-// Blacklist edits the list kept in the settings. An entry is an address or
-// range, optionally followed by # and a note.
-func (e *Engine) Blacklist(entry string, on bool) error {
-	addr, note, _ := strings.Cut(entry, "#")
-	addr = strings.TrimSpace(addr)
-	if _, _, ok := parseSpan(addr); !ok {
-		return fmt.Errorf("%q is not an address or range", addr)
-	}
-	s := e.Settings()
-	if on && s.trusted().has(strings.SplitN(addr, "/", 2)[0]) {
-		return fmt.Errorf("%s is one of your trusted addresses. Remove it there first", addr)
-	}
-	s.Blacklist = slices.DeleteFunc(slices.Clone(s.Blacklist), func(x string) bool {
-		x, _, _ = strings.Cut(x, "#")
-		return strings.TrimSpace(x) == addr
-	})
-	if on {
-		if note = strings.TrimSpace(note); note != "" {
-			addr += " # " + clip(note, 200)
-		}
-		s.Blacklist = append(s.Blacklist, addr)
-	}
-	return e.SetSettings(s)
 }
 
 var listName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
@@ -275,10 +268,9 @@ func (e *Engine) AddList(name string, r io.Reader) (BlackList, error) {
 	if n == 0 || bad > n {
 		return BlackList{}, fmt.Errorf("%s does not look like a list of addresses: %d lines could be read and %d could not", name, n, bad)
 	}
-	if err := os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
+	if err := e.changeLists(false, func() error { return os.Rename(f.Name(), filepath.Join(dir, name)) }); err != nil {
 		return BlackList{}, err
 	}
-	e.checkLists()
 	return BlackList{Name: name, Entries: n, Skipped: bad}, nil
 }
 
@@ -287,27 +279,31 @@ func (e *Engine) RemoveList(name string) error {
 	if name != filepath.Base(name) || strings.HasPrefix(name, ".") {
 		return errors.New("no such list")
 	}
-	if err := os.Remove(filepath.Join(e.dir, ListFolder, name)); err != nil {
-		return err
-	}
-	e.checkLists()
-	return nil
+	return e.changeLists(false, func() error { return os.Remove(filepath.Join(e.dir, ListFolder, name)) })
 }
 
-func (e *Engine) checkLists() {
+// checkLists notices files that were changed by someone else. A deep check
+// compares their content.
+func (e *Engine) checkLists(deep bool) { e.changeLists(deep, nil) }
+
+func (e *Engine) changeLists(deep bool, do func() error) error {
 	e.blackMu.Lock()
-	changed := e.reloadLists()
+	theirs := e.reloadLists(deep || do != nil)
+	if theirs {
+		e.noteLists(true)
+	}
+	ours := false
+	var err error
+	if do != nil {
+		if err = do(); err == nil {
+			if ours = e.reloadLists(true); ours {
+				e.noteLists(false)
+			}
+		}
+	}
 	e.blackMu.Unlock()
-	if changed {
+	if theirs || ours {
 		e.reexamine()
 	}
-}
-
-// Lists returns the loaded files and the user's own entries.
-func (e *Engine) Lists() (own []string, files []BlackList) {
-	own, files = e.Settings().Blacklist, []BlackList{}
-	if b := e.black.Load(); b != nil && b.lists != nil {
-		files = append(files, b.lists.info...)
-	}
-	return
+	return err
 }

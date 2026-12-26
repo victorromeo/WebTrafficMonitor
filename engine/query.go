@@ -90,18 +90,18 @@ func (e *Engine) pick(id string) []*Source {
 
 // Point is one step of the timeline.
 type Point struct {
-	T        int64     `json:"t"`
-	Req      uint32    `json:"req"`
-	Class    [6]uint32 `json:"class"`
-	Bytes    int64     `json:"bytes"`
-	Visitors int       `json:"visitors"`
-	P50      float64   `json:"p50"`
-	P95      float64   `json:"p95"`
-	Attack   uint32    `json:"attack"`
-	Odd      uint32    `json:"odd"`
-	Login    uint32    `json:"login"`
-	Exp      float64   `json:"exp"`
-	Risk     [4]uint32 `json:"risk"` // requests by level: OK, potential, suspicious, blacklisted
+	T        int64           `json:"t"`
+	Req      uint32          `json:"req"`
+	Class    [6]uint32       `json:"class"`
+	Bytes    int64           `json:"bytes"`
+	Visitors int             `json:"visitors"`
+	P50      float64         `json:"p50"`
+	P95      float64         `json:"p95"`
+	Attack   uint32          `json:"attack"`
+	Odd      uint32          `json:"odd"`
+	Login    uint32          `json:"login"`
+	Exp      float64         `json:"exp"`
+	Risk     [nLevels]uint32 `json:"risk"` // requests by level: OK, potential, suspicious, blacklisted, whitelisted
 }
 
 // Totals are the headline numbers of a period.
@@ -253,7 +253,17 @@ func (e *Engine) Summarise(id string, from, to int64) Summary {
 	rt := e.rater()
 	for _, s := range e.pick(id) {
 		rt.risks(s, f, t, step, out.Points)
+		quiet := func(m *Minute) *Minute { // whitelisted servers send nothing suspicious
+			q := rt.trust.without(m)
+			if q != m {
+				c := *m
+				c.Attack, c.Odd, c.AlienOnly = q.Attack, q.Odd, q.AlienOnly
+				return &c
+			}
+			return m
+		}
 		s.each(f, t, func(x int64, mm *Minute) {
+			mm = quiet(mm)
 			i := (x - f) / step
 			p := &out.Points[i]
 			p.Req += mm.Req
@@ -271,7 +281,7 @@ func (e *Engine) Summarise(id string, from, to int64) Summary {
 			out.Heat[(int(lt.Weekday())+6)%7][lt.Hour()] += int64(mm.Req)
 			heatN[x/60] = true
 		})
-		s.each(f-(t-f), f, func(_ int64, mm *Minute) { prev.add(mm) })
+		s.each(f-(t-f), f, func(_ int64, mm *Minute) { prev.add(quiet(mm)) })
 		s.gather(m, f, t)
 	}
 	top := m.topIPs(50, func(s *IPStat) uint32 { return s.Req })
@@ -345,7 +355,10 @@ func (e *Engine) Summarise(id string, from, to int64) Summary {
 	out.Agents, out.Refs, out.Codes = kv(topKV(m.agents, 50)), kv(topKV(m.refs, 50)), kv(topKV(m.codes, 50))
 	out.Methods, out.Hosts = kv(topKV(m.meths, 20)), kv(topKV(m.hosts, 50))
 	var th [nThreat]uint32
-	for _, s := range m.ips {
+	for ip, s := range m.ips {
+		if rt.trust.has(ip) {
+			continue
+		}
 		for i, v := range s.Threat {
 			th[i] += v
 		}
@@ -453,7 +466,7 @@ type Filter struct {
 	Source, IP, Path, Text, Method, Status, Threat string
 	From, To                                       int64
 	Limit                                          int
-	Level                                          string // "", ok, potential, suspicious, blacklisted or risky (all but ok)
+	Level                                          string // "", ok, potential, suspicious, blacklisted, whitelisted or risky
 	Country                                        string // code or name
 	where                                          func(string) bool
 	net                                            ipSet
@@ -483,11 +496,11 @@ type Request struct {
 
 // Found is a page of matching requests, newest first.
 type Found struct {
-	Requests []Request `json:"requests"`
-	Matched  int64     `json:"matched"`
-	Levels   [4]int64  `json:"levels"`  // of the matching requests, before the level filter
-	Partial  bool      `json:"partial"` // stopped early; there may be more
-	From     int64     `json:"from"`    // how far back the search got
+	Requests []Request      `json:"requests"`
+	Matched  int64          `json:"matched"`
+	Levels   [nLevels]int64 `json:"levels"`  // of the matching requests, before the level filter
+	Partial  bool           `json:"partial"` // stopped early; there may be more
+	From     int64          `json:"from"`    // how far back the search got
 }
 
 func toRequest(src, country string, r *parse.Record) Request {
@@ -550,10 +563,10 @@ func (f *Filter) match(r *parse.Record) bool {
 }
 
 // Levels names the request levels, in order.
-var Levels = []string{"ok", "potential", "suspicious", "blacklisted"}
+var Levels = []string{"ok", "potential", "suspicious", "blacklisted", "whitelisted"}
 
 func (f *Filter) wants(l int) bool {
-	return f.Level == "" || f.Level == Levels[l] || f.Level == "risky" && l > LevelOK
+	return f.Level == "" || f.Level == Levels[l] || f.Level == "risky" && l > LevelOK && l < LevelWhitelisted
 }
 
 func containsFold(s, lower string) bool { return strings.Contains(strings.ToLower(s), lower) }
@@ -566,7 +579,7 @@ func (e *Engine) Search(f Filter) (Found, error) {
 	}
 	f.Text = strings.ToLower(f.Text)
 	if f.Level != "" && f.Level != "risky" && !slices.Contains(Levels, f.Level) {
-		return Found{}, fmt.Errorf("%q is not a level: use ok, potential, suspicious, blacklisted or risky", f.Level)
+		return Found{}, fmt.Errorf("%q is not a level: use ok, potential, suspicious, blacklisted, whitelisted or risky", f.Level)
 	}
 	if strings.Contains(f.IP, "/") {
 		p, err := parsePrefix(f.IP)
