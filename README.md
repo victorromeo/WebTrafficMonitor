@@ -149,10 +149,7 @@ Needs Go 1.24 or later, and no network access.
     make dist     # packages for Windows, macOS and Linux, in dist/
     make help     # everything else
 
-Without `make`, for example on Windows:
-
-    go build -o wtm.exe .
-    go test ./...
+On Windows, `make.bat` has the same targets and needs nothing but Go. In PowerShell, write `.\make test` instead of `make test`.
 
 Third-party data in the program is listed in `THIRD-PARTY.md`.
 

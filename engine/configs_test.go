@@ -68,7 +68,7 @@ func TestConfigChain(t *testing.T) {
 		t.Fatal(got)
 	}
 	al := e.ConfigAlerts(0, 1<<62)
-	if len(al) != 2 || al[1].Path != site+"/web.config" || al[0].Peak != 2 || len(told) != 2 {
+	if len(al) != 2 || al[1].Path != filepath.Join(site, "web.config") || al[0].Peak != 2 || len(told) != 2 {
 		t.Fatalf("%d told, %+v", len(told), al)
 	}
 	e.Ack(al[1].ID, true)

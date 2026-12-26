@@ -1,0 +1,6 @@
+# The same line endings on every computer: gofmt
+# expects LF, the Windows command prompt expects CRLF.
+*      text=auto eol=lf
+*.bat  text eol=crlf
+*.gz   binary
+*.dll  binary
