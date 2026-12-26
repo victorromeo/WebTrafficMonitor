@@ -1,0 +1,288 @@
+package engine
+
+import (
+	"cmp"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+
+	"webtrafficmonitor/geo"
+	"webtrafficmonitor/parse"
+)
+
+// Posture learns the security circumstances requests normally have: whether a
+// page refuses strangers, whether its visitors are signed in, which methods
+// it accepts, how connections are encrypted, and where accounts are used
+// from. A request that breaks one of these habits is marked.
+type Posture struct {
+	Pages    map[string]*PageAccess
+	Verbs    map[string]*Verb
+	Total    int64 // requests seen
+	Accounts map[string]*Account
+	TLS      [5]int64 // requests by parse.TLS level
+	OldTLS   int64    // successful requests over an outdated protocol
+	Plain    int64    // successful requests without encryption, on a site that has it
+}
+
+// PageAccess is what normally happens to requests for one page.
+type PageAccess struct {
+	N        int // requests that were served or refused
+	Hits     int // all requests that were not errors
+	Refused  int // 401 or 403
+	Served   int
+	SignedIn int // served to a named user
+	Clients  []uint32
+	Methods  map[string]int
+	Broke    []uint32 // clients that recently got something the page never gave before
+}
+
+// Account is where one user name is normally used.
+type Account struct {
+	N      int
+	Nets   []string
+	Agents []string
+	From   []string // countries, by code
+}
+
+// Change is a security change seen in one minute.
+type Change struct {
+	Kind   string // access, method, encryption, account, pair
+	What   string // the page or account
+	Text   string
+	Client string
+	N      uint32
+}
+
+const (
+	maxAccounts  = 5000
+	refusedPages = 40 // refusals before a page counts as protected
+)
+
+func network(ip string) string {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	bits := 16
+	if a.Is6() {
+		bits = 40
+	}
+	p, _ := a.Prefix(bits)
+	return p.String()
+}
+
+// check returns "kind|page or account|explanation", or "".
+func (ps *Posture) check(r *parse.Record, agent string, country func(string) string) string {
+	if ps.Pages == nil {
+		ps.Pages, ps.Accounts = map[string]*PageAccess{}, map[string]*Account{}
+	}
+	served := r.Status >= 200 && r.Status < 300 || r.Status == 304
+	refused := r.Status == 401 || r.Status == 403
+	client := uint32(hash64(r.IP))
+	out := ""
+	say := func(kind, what, f string, a ...any) {
+		if out == "" {
+			out = kind + "|" + strings.ReplaceAll(what, "|", "/") + "|" + fmt.Sprintf(f, a...)
+		}
+	}
+
+	moved := r.Status >= 300 && r.Status < 400 && !served
+	if served || refused || moved {
+		key := pageKey(r.Path)
+		pg := ps.Pages[key]
+		if pg == nil {
+			if len(ps.Pages) >= maxPages {
+				ps.trim()
+			}
+			pg = &PageAccess{Methods: map[string]int{}}
+			ps.Pages[strings.Clone(key)] = pg
+		}
+		known := len(pg.Clients) >= 5
+		broke := false
+		if served && r.User == "" && r.Method != "OPTIONS" {
+			if known && pg.Refused >= refusedPages && pg.Served*100 < pg.N*3 {
+				say("access", key, "%s normally refuses access (%d of %d requests), but this one was answered with success", key, pg.Refused, pg.N)
+				broke = true
+			} else if known && pg.SignedIn >= refusedPages && pg.SignedIn*100 > pg.Served*97 {
+				say("access", key, "%s is normally only served to signed-in users, but this request had no user", key)
+				broke = true
+			}
+		}
+		if served && len(pg.Clients) >= readyClients && pg.Hits >= readyQueries && pg.Methods[r.Method] == 0 && r.Method != "HEAD" && r.Method != "OPTIONS" {
+			say("method", key, "%s accepted a %s request, a method it has not used before", key, clip(r.Method, 16))
+			broke = true
+		}
+		// The first few clients do not change what is normal. If many get the
+		// same treatment, the site itself has changed and that is the new rule.
+		learn := !broke
+		if broke {
+			if pg.Broke = note(pg.Broke, client, adoptClients); len(pg.Broke) >= adoptClients {
+				learn, pg.Broke = true, nil
+				pg.N, pg.Hits, pg.Refused, pg.Served, pg.SignedIn = 0, 0, 0, 0, 0
+			}
+		}
+		if learn {
+			if !moved {
+				pg.N++
+			}
+			if !refused {
+				pg.Hits++
+			}
+			pg.Clients = note(pg.Clients, client, clientsTraced)
+			if len(pg.Methods) < 12 && !refused {
+				pg.Methods[strings.Clone(clip(r.Method, 16))]++
+			}
+			if refused {
+				pg.Refused++
+			} else if served {
+				pg.Served++
+				if r.User != "" {
+					pg.SignedIn++
+				}
+			}
+		}
+	}
+
+	if r.TLS != parse.TLSUnknown {
+		modern := ps.TLS[parse.TLS12] + ps.TLS[parse.TLS13]
+		total := modern + ps.TLS[parse.TLSNone] + ps.TLS[parse.TLSOld]
+		usual := modern >= 500 && modern*100 >= total*99
+		if served && r.TLS == parse.TLSOld {
+			ps.OldTLS++
+			if usual {
+				say("encryption", "outdated protocol", "used an outdated TLS version, when over 99%% of requests use TLS 1.2 or later")
+			}
+		}
+		if served && r.TLS == parse.TLSNone && modern > 0 {
+			ps.Plain++
+			if usual {
+				say("encryption", "no encryption", "was served without encryption, when over 99%% of requests are encrypted")
+			}
+		}
+		ps.TLS[r.TLS]++
+	}
+
+	if r.User != "" && (served || r.Status >= 300 && r.Status < 400) {
+		ac := ps.Accounts[r.User]
+		if ac == nil {
+			if len(ps.Accounts) >= maxAccounts {
+				for k, v := range ps.Accounts {
+					if v.N < 20 {
+						delete(ps.Accounts, k)
+					}
+				}
+			}
+			if len(ps.Accounts) >= maxAccounts {
+				return out
+			}
+			ac = &Account{}
+			ps.Accounts[strings.Clone(r.User)] = ac
+		}
+		net, cc := network(r.IP), country(r.IP)
+		newNet, newAgent := !slices.Contains(ac.Nets, net), !slices.Contains(ac.Agents, agent)
+		if newNet && newAgent && ac.N >= 30 {
+			say("account", r.User, "account %q was used from a new network (%s) and a new browser (%s) at the same time%s", clip(r.User, 40), net, agent, newCountry(cc, ac.From))
+		}
+		ac.N++
+		add := func(l []string, v string, is bool) []string {
+			if !is {
+				return l
+			}
+			if len(l) >= 30 {
+				l = l[1:]
+			}
+			return append(l, strings.Clone(v))
+		}
+		if cc != geo.Unknown {
+			ac.From = add(ac.From, cc, !slices.Contains(ac.From, cc))
+		}
+		ac.Nets, ac.Agents = add(ac.Nets, net, newNet), add(ac.Agents, agent, newAgent)
+	}
+	return out
+}
+
+// newCountry adds to the explanation when an account turns up in a country it
+// was never used from.
+func newCountry(cc string, before []string) string {
+	if cc == geo.Unknown || cc == geo.Private || len(before) == 0 || slices.Contains(before, cc) {
+		return ""
+	}
+	l := make([]string, 0, 3)
+	for _, c := range before[:min(len(before), 3)] {
+		l = append(l, geo.CountryName(c))
+	}
+	return fmt.Sprintf(", and from %s for the first time (before: %s)", geo.CountryName(cc), strings.Join(l, ", "))
+}
+
+func (ps *Posture) trim() {
+	keys := make([]string, 0, len(ps.Pages))
+	for k := range ps.Pages {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return cmp.Compare(ps.Pages[a].N, ps.Pages[b].N) })
+	for _, k := range keys[:len(keys)/4] {
+		delete(ps.Pages, k)
+	}
+}
+
+// noteChange adds a request's security change to its minute.
+func (m *Minute) noteChange(r *parse.Record) {
+	p := strings.SplitN(r.Change, "|", 3)
+	if len(p) != 3 {
+		return
+	}
+	for i := range m.Changes {
+		if c := &m.Changes[i]; c.Kind == p[0] && c.What == p[1] {
+			c.N++
+			return
+		}
+	}
+	if len(m.Changes) < 20 {
+		m.Changes = append(m.Changes, Change{strings.Clone(p[0]), strings.Clone(p[1]), strings.Clone(p[2]), strings.Clone(r.IP), 1})
+	}
+}
+
+func (e *Engine) stepChanges(s *Source, d *detector, t int64, m *Minute, hit map[string]bool) {
+	if m == nil {
+		return
+	}
+	for _, c := range m.Changes {
+		if d.trust.has(c.Client) {
+			continue
+		}
+		rule := c.Kind
+		if rule == "method" {
+			rule = "newmethod"
+		}
+		a := Alert{Rules: []string{rule}, Kind: "security", Metric: "changes", Severity: "warning", Client: c.Client, Peak: float64(c.N),
+			Evidence: []string{fmt.Sprintf("First seen from %s; %s in that minute", c.Client, count(c.N, "request"))}}
+		a.Detail = strings.ToUpper(c.Text[:1]) + c.Text[1:] + "."
+		switch c.Kind {
+		case "access":
+			a.Severity, a.Path, a.Title = "critical", c.What, "Protected page opened without sign-in"
+			a.Advice = "Open this page in a private browser window. If it shows its content, access control has been lost: check the last configuration change or release."
+		case "method":
+			a.Path, a.Title = c.What, "Page accepted a new kind of request"
+			a.Advice = "If you did not just release this, check what the request changed, and restrict the methods this page accepts."
+		case "encryption":
+			a.Client, a.Title, a.Severity = "", "Connection with weaker security", "info"
+			a.Detail = "A request " + c.Text + "."
+			a.Advice = "Turn off TLS 1.0 and 1.1 and redirect plain HTTP to HTTPS. See Recommendations for the lines to add."
+		case "account":
+			a.Title = "Account used from a new place"
+			a.Advice = "Ask the account's owner whether this was them. If not, end its sessions and change its password."
+		case "pair":
+			a.Kind, a.Title = "pair", "Unrelated addresses acting together"
+			if !strings.Contains(c.What, " and ") {
+				a.Client = c.What
+			}
+			a.Advice = "One operator switching between addresses looks like this, and so does a stolen session. Some antivirus and company filters also re-request what their users open, so check who owns the second address first."
+		default:
+			continue
+		}
+		k := "security:" + c.Kind + ":" + c.What
+		hit[k] = true
+		e.raise(s, d, k, t, a)
+	}
+}

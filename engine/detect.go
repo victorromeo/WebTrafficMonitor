@@ -1,0 +1,1026 @@
+package engine
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"webtrafficmonitor/parse"
+)
+
+// Alert is one incident. It is updated while it lasts.
+type Alert struct {
+	ID         string   `json:"id"`
+	Source     string   `json:"source"`
+	SourceName string   `json:"sourceName"`
+	Kind       string   `json:"kind"` // spike, drop, errors, slow, logins, client, exposure, query, methods, range, pair, security, rule
+	Metric     string   `json:"metric"`
+	Severity   string   `json:"severity"` // info, warning, critical
+	Rules      []string `json:"rules"`    // the detection rules behind it
+	Title      string   `json:"title"`
+	Detail     string   `json:"detail"`
+	Client     string   `json:"client,omitempty"`
+	Path       string   `json:"path,omitempty"`
+	Start      int64    `json:"start"` // ms
+	Last       int64    `json:"last"`  // ms, the last minute it was seen
+	Open       bool     `json:"open"`
+	Peak       float64  `json:"peak"`
+	Expected   float64  `json:"expected"`
+	Evidence   []string `json:"evidence"`
+	Advice     string   `json:"advice"`
+	Acked      bool     `json:"acked"`
+	Places     []Place  `json:"places,omitempty"`
+
+	key     string
+	quiet   int
+	judged  string // worst severity so far, for clients
+	told    bool   // passed on to notify
+	signals map[string]uint32
+}
+
+const (
+	window   = 60 // minutes of recent history a spike is judged against
+	warmup   = 15 // minutes needed before judging at all
+	day      = 1440
+	seasonal = 7 // days
+	ipWindow = 5 // minutes over which one client's behaviour is added up
+)
+
+type metric struct {
+	key, title, unit string
+	kind             string
+	recent           []float64 // up to window values, oldest first
+	hist             []float32 // seasonal*day values, NaN when unknown; nil if unused
+	prevHot          bool
+	ratioFloor       float64 // smallest meaningful spread
+	minAbs           float64
+	minRatio         float64
+	frozen           int
+}
+
+type ipWin struct {
+	at    [ipWindow]int64
+	st    [ipWindow]IPStat
+	rate  float64 // slow average of requests a minute
+	since int64
+	last  int64
+}
+
+// detector walks a source minute by minute. It holds no clock: live traffic
+// and old logs go through exactly the same steps.
+type detector struct {
+	set     Settings
+	trust   ipSet
+	next    int64 // the next minute to close
+	first   int64
+	metrics []*metric
+	ips     map[string]*ipWin
+	open    map[string]*Alert
+	ruleRun []int
+	zero    int
+	lull    int     // longest quiet spell that turned out to be normal
+	reqs    float64 // slow averages, for how many requests one visitor makes
+	guests  float64
+	pathOK  map[string]bool
+	nets    map[string]*netWin
+}
+
+func newDetector(set Settings, first int64) *detector {
+	d := &detector{set: set, trust: set.trusted(), next: first, first: first, ips: map[string]*ipWin{}, open: map[string]*Alert{}, ruleRun: make([]int, len(set.Rules)), pathOK: map[string]bool{}, nets: map[string]*netWin{}}
+	hist := func() []float32 {
+		h := make([]float32, seasonal*day)
+		for i := range h {
+			h[i] = float32(math.NaN())
+		}
+		return h
+	}
+	mr := float64(set.MinRequests)
+	d.metrics = []*metric{
+		{key: "requests", title: "Traffic spike", unit: "requests/min", kind: "spike", minAbs: mr, ratioFloor: 1, hist: hist()},
+		{key: "visitors", title: "Visitor spike", unit: "visitors/min", kind: "spike", minAbs: max(20, mr/3), ratioFloor: 1, hist: hist()},
+		{key: "bytes", title: "Bandwidth spike", unit: "MB/min", kind: "spike", minAbs: 20, ratioFloor: 1, hist: hist()},
+		{key: "error4_pct", title: "Jump in rejected requests (4xx)", unit: "% of requests", kind: "errors", minAbs: 15, ratioFloor: 4},
+		{key: "error5_pct", title: "Jump in server errors (5xx)", unit: "% of requests", kind: "errors", minAbs: 3, ratioFloor: 1},
+		{key: "p95_ms", title: "Responses slowed down", unit: "ms (95th percentile)", kind: "slow", minAbs: 500, ratioFloor: 50},
+		{key: "logins", title: "Surge of login attempts", unit: "attempts/min", kind: "logins", minAbs: 30, ratioFloor: 1},
+		{key: "odd_queries", title: "Unusual queries from many requests", unit: "unusual queries/min", kind: "query", minAbs: 20, ratioFloor: 1},
+		{key: "wrong_tech", title: "Many requests for technology this site does not use", unit: "mismatches/min", kind: "technology", minAbs: 20, ratioFloor: 1},
+	}
+	d.metrics = append(d.metrics, &metric{key: "nonget_pct", title: "Shift in request methods", unit: "% of requests are not GET", kind: "methods", minAbs: 20, ratioFloor: 4})
+	for _, m := range d.metrics {
+		if v := set.tuning(m.key).Min; v > 0 {
+			m.minAbs = v
+		}
+	}
+	return d
+}
+
+func value(m *Minute, key string) (v float64, ok bool) {
+	if m == nil {
+		switch key {
+		case "requests", "visitors", "bytes", "logins", "attacks", "odd_queries", "wrong_tech":
+			return 0, true
+		}
+		return 0, false
+	}
+	switch key {
+	case "requests":
+		return float64(m.Req), true
+	case "visitors":
+		return float64(m.Uniq), true
+	case "bytes":
+		return float64(m.Bytes) / 1e6, true
+	case "error4_pct":
+		return 100 * float64(m.Class[4]) / float64(m.Req), m.Req >= 20
+	case "nonget_pct":
+		return 100 * float64(m.NonGet) / float64(m.Req), m.Req >= 30
+	case "error5_pct":
+		return 100 * float64(m.Class[5]) / float64(m.Req), m.Req >= 20
+	case "p95_ms":
+		if m.LatN < 20 {
+			return 0, false
+		}
+		return quantile(m.Lat, 0.95), true
+	case "logins":
+		return float64(m.Login), true
+	case "attacks":
+		return float64(m.Attack), true
+	case "odd_queries":
+		return float64(m.Odd), true
+	case "wrong_tech":
+		return float64(m.Alien), true
+	}
+	return 0, false
+}
+
+func median(a []float64) float64 {
+	if len(a) == 0 {
+		return 0
+	}
+	b := slices.Clone(a)
+	slices.Sort(b)
+	n := len(b)
+	if n%2 == 1 {
+		return b[n/2]
+	}
+	return (b[n/2-1] + b[n/2]) / 2
+}
+
+// expect returns the expected value, its spread and the highest normal value.
+func (m *metric) expect(t int64) (exp, low, spread, top float64, ok bool) {
+	if len(m.recent) < warmup {
+		return
+	}
+	med := median(m.recent)
+	dev := make([]float64, len(m.recent))
+	for i, v := range m.recent {
+		dev[i] = math.Abs(v - med)
+	}
+	mad := 1.4826 * median(dev)
+	top = slices.Max(m.recent)
+	exp, low = med, med
+	if m.hist != nil {
+		// The same time on earlier days, so the daily rush is not a surprise.
+		var s []float64
+		days := 0
+		for d := int64(1); d < seasonal; d++ {
+			n := 0
+			for o := int64(-10); o <= 10; o++ {
+				x := t - d*day + o
+				if v := m.hist[((x%(seasonal*day))+seasonal*day)%(seasonal*day)]; v == v {
+					s = append(s, float64(v))
+					n++
+				}
+			}
+			if n > 10 {
+				days++
+			}
+		}
+		if days >= 2 {
+			sm := median(s)
+			exp, low = max(exp, sm), min(low, sm)
+			slices.Sort(s)
+			top = max(top, s[len(s)*9/10])
+		}
+	}
+	spread = max(mad, m.ratioFloor, 0.1*exp)
+	switch m.key {
+	case "requests", "visitors", "logins", "odd_queries", "wrong_tech":
+		spread = max(spread, math.Sqrt(exp))
+	}
+	return exp, low, spread, top, true
+}
+
+func (m *metric) push(t int64, v float64, known bool) {
+	if m.hist != nil {
+		i := ((t % (seasonal * day)) + seasonal*day) % (seasonal * day)
+		if known {
+			m.hist[i] = float32(v)
+		} else {
+			m.hist[i] = float32(math.NaN())
+		}
+	}
+	if known {
+		if len(m.recent) == window {
+			copy(m.recent, m.recent[1:])
+			m.recent = m.recent[:window-1]
+		}
+		m.recent = append(m.recent, v)
+	}
+}
+
+func (d *detector) factors() (z, ratio float64) { return factorsOf(d.set.Sensitivity) }
+
+func factorsOf(sensitivity string) (z, ratio float64) {
+	switch sensitivity {
+	case "low":
+		return 9, 3
+	case "high":
+		return 4, 1.5
+	}
+	return 6, 2
+}
+
+func (e *Engine) raise(s *Source, d *detector, key string, t int64, a Alert) *Alert {
+	if !d.set.tune(&a) {
+		return &a // switched off: the caller fills it in, and nobody sees it
+	}
+	x := d.open[key]
+	if x == nil {
+		a.key, a.Source, a.SourceName, a.Open = key, s.ID, s.Name, true
+		a.Start, a.Last = t*minuteMS, t*minuteMS
+		a.ID = fmt.Sprintf("%016x", hash64(fmt.Sprintf("%s|%s|%d", s.ID, key, t)))
+		a.Acked = e.acks[a.ID]
+		if a.Evidence == nil {
+			a.Evidence = []string{}
+		}
+		x = &a
+		d.open[key] = x
+		s.alerts = append(s.alerts, x)
+		return x
+	}
+	x.Last, x.quiet = t*minuteMS, 0
+	x.Severity = worse(x.Severity, a.Severity)
+	if a.Kind == "drop" && a.Peak < x.Peak || a.Kind != "drop" && a.Peak > x.Peak {
+		x.Peak, x.Title, x.Detail = a.Peak, a.Title, a.Detail
+		if len(a.Evidence) > 0 {
+			x.Evidence = a.Evidence
+		}
+	}
+	return x
+}
+
+func num(v float64) string {
+	switch {
+	case v >= 1e6:
+		return fmt.Sprintf("%.1fM", v/1e6)
+	case v >= 1e4:
+		return fmt.Sprintf("%.0fK", v/1e3)
+	case v >= 100 || v == math.Trunc(v):
+		return fmt.Sprintf("%.0f", v)
+	}
+	return fmt.Sprintf("%.1f", v)
+}
+
+func pct(a, b uint32) string { return fmt.Sprintf("%.0f%%", 100*float64(a)/float64(max(b, 1))) }
+
+// evidence names who and what made up a minute.
+func (e *Engine) evidence(m *Minute, key string) []string {
+	if m == nil {
+		return nil
+	}
+	t := newMaps(minKeys)
+	m.into(t)
+	var out []string
+	score := func(s *PathStat) uint32 { return s.Req }
+	word := "of requests"
+	total := m.Req
+	switch key {
+	case "error5_pct":
+		score, word, total = func(s *PathStat) uint32 { return s.E5 }, "of the server errors", m.Class[5]
+	case "error4_pct":
+		score, word, total = func(s *PathStat) uint32 { return s.E4 }, "of the rejected requests", m.Class[4]
+	case "p95_ms":
+		var worst PathRow
+		for k, p := range t.paths {
+			if p.LatN >= 5 && p.LatUS > worst.LatUS {
+				worst = PathRow{k, *p}
+			}
+		}
+		if worst.LatN > 0 {
+			out = append(out, fmt.Sprintf("%s averaged %s ms over %d requests", worst.K, num(float64(worst.LatUS)/float64(worst.LatN)/1000), worst.LatN))
+		}
+		return out
+	}
+	if key == "nonget_pct" {
+		out = append(out, "Methods in that minute: "+methodMix(t.meths, m.Req))
+	}
+	if key == "wrong_tech" {
+		for _, r := range t.topIPs(3, func(s *IPStat) uint32 { return s.Threat[oddTech] }) {
+			out = append(out, fmt.Sprintf("%s sent %d, asking for %s, such as %s", r.K, r.Threat[oddTech], r.Asked, r.AskedFor))
+		}
+		return out
+	}
+	if key == "odd_queries" {
+		for _, r := range t.topIPs(2, func(s *IPStat) uint32 { return s.Threat[oddQuery] }) {
+			out = append(out, fmt.Sprintf("%s sent %d, such as %s", r.K, r.Threat[oddQuery], r.OddNote))
+		}
+		return out
+	}
+	if key == "bytes" {
+		for k, p := range t.paths {
+			if p.Bytes*3 > m.Bytes {
+				out = append(out, fmt.Sprintf("%s accounted for %s", k, size(p.Bytes)))
+			}
+		}
+		for k, c := range t.ips {
+			if c.Bytes*3 > m.Bytes {
+				out = append(out, fmt.Sprintf("%s downloaded %s", k, size(c.Bytes)))
+			}
+		}
+		return out
+	}
+	if p := t.topPaths(1, score); len(p) > 0 {
+		out = append(out, fmt.Sprintf("%s received %s %s", p[0].K, pct(score(&p[0].PathStat), total), word))
+	}
+	if key == "error4_pct" || key == "logins" {
+		if p := t.topIPs(1, func(s *IPStat) uint32 {
+			if key == "logins" {
+				return s.Login
+			}
+			return s.E4
+		}); len(p) > 0 {
+			out = append(out, fmt.Sprintf("%s was the most active client behind it", p[0].K))
+		}
+	} else if p := t.topIPs(1, func(s *IPStat) uint32 { return s.Req }); len(p) > 0 && key != "error5_pct" {
+		out = append(out, fmt.Sprintf("%s sent %s of requests, out of %d clients", p[0].K, pct(p[0].Req, m.Req), m.Uniq))
+	}
+	if key == "requests" || key == "visitors" || key == "logins" {
+		if c := e.mainCountry(t); c != "" {
+			out = append(out, c)
+		}
+	}
+	if m.Req > 0 && key == "requests" {
+		out = append(out, fmt.Sprintf("%s of requests came from bots or scripts", pct(m.Bots, m.Req)))
+	}
+	return out
+}
+
+var advice = map[string]string{
+	"requests":    "Check whether the busiest page or client is expected, for example a campaign or a crawler. If not, rate-limit the client or cache the page.",
+	"visitors":    "Many separate clients arriving together is either publicity or a distributed flood. Look at referrers and browsers to tell them apart.",
+	"bytes":       "Look for large downloads by one client, or a page that suddenly serves much bigger files.",
+	"error4_pct":  "One client causing most of these points to scanning. Many clients points to a broken link or a bad release.",
+	"error5_pct":  "Check the application and server error logs for the pages listed, and any release made just before this started.",
+	"p95_ms":      "Compare with traffic at the same time. If traffic is normal, look at the slow page's database or upstream service.",
+	"odd_queries": "Look at the requests below. If they come from your own new release, this stops by itself once several visitors use it. If not, someone is testing how your pages handle unexpected input.",
+	"wrong_tech":  "Someone is trying attacks meant for other kinds of site, from several addresses. Refuse those addresses early; Recommendations has the lines.",
+	"nonget_pct":  "Many more forms, API writes or HEAD requests than usual. Check whether one client or page is behind it: spam bots and password guessing both look like this.",
+	"logins":      "If many clients are involved this is likely password stuffing. Turn on rate limiting and multi-factor sign-in.",
+}
+
+// step examines minute t. A partial step looks at a minute that is still
+// filling up: it can raise alerts early but never learns from the minute.
+func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
+	m := s.minute(t)
+	zT, rT := d.factors()
+	hit := map[string]bool{}
+	e.stepClients(s, d, t, m, hit, partial)
+
+	for _, x := range d.metrics {
+		v, known := value(m, x.key)
+		exp, low, spread, top, ok := x.expect(t)
+		if x.key == "requests" && ok {
+			if m != nil {
+				m.Exp = float32(exp)
+			} else if h := s.hours[t/60]; h != nil && exp > 0 && !partial {
+				h.Min[t%60] = &Minute{Exp: float32(exp)} // a silence, for the chart
+			}
+		}
+		hot := false
+		if known && ok && v >= x.minAbs {
+			sp := spread
+			if strings.HasSuffix(x.key, "_pct") { // small samples swing more
+				p := min(max(exp/100, 0.01), 0.99)
+				sp = max(sp, 100*math.Sqrt(p*(1-p)/float64(m.Req)))
+			}
+			if x.key == "requests" || x.key == "bytes" { // visitors come in lumps of several requests
+				lump := d.reqs / max(d.guests, 1)
+				if x.key == "bytes" {
+					lump *= max(exp, median(x.recent)) / max(median(d.metrics[0].recent), 1)
+				}
+				sp = max(sp, 1.5*math.Sqrt(max(exp, lump)*lump))
+			}
+			z := (v - exp) / sp
+			zT, rT := zT, rT
+			if own := d.set.tuning(x.key).Sensitivity; own != "" {
+				zT, rT = factorsOf(own)
+			}
+			hot = z >= zT && v >= rT*exp && v > 1.2*top
+			// A moderate rise has to last two minutes, a big one does not.
+			if hot && !x.prevHot && z < 2*zT && d.open[x.key] == nil {
+				if !partial {
+					x.prevHot = true
+				}
+				hot = false
+			} else if hot {
+				if d.explained(m, x.key) {
+					continue // already reported as one client's doing
+				}
+				sev := "warning"
+				if x.key == "nonget_pct" {
+					sev = "info"
+				}
+				switch {
+				case x.key == "error5_pct" && v >= 20, x.kind == "spike" && x.key != "bytes" && v >= 10*max(exp, 1) && v >= 5*x.minAbs, x.key == "logins" && v >= 200:
+					sev = "critical"
+				}
+				det := strings.ReplaceAll(fmt.Sprintf("%s %s, when about %s is normal at this time.", num(v), x.unit, num(exp)), " %", "%")
+				hit[x.key] = true
+				a := e.raise(s, d, x.key, t, Alert{Rules: []string{x.key}, Kind: x.kind, Metric: x.key, Severity: sev, Title: x.title, Detail: det, Peak: v, Expected: exp, Advice: advice[x.key]})
+				if a.Peak == v {
+					a.Evidence = e.evidence(m, x.key)
+				}
+				if x.prevHot && !partial && a.Start == t*minuteMS {
+					a.Start = (t - 1) * minuteMS
+				}
+			} else if !partial {
+				x.prevHot = false
+			}
+		} else if !partial {
+			x.prevHot = false
+		}
+		if partial {
+			continue
+		}
+		if x.key == "requests" && ok && d.set.DropAlerts {
+			// Traffic falling away can mean an outage nobody else reports.
+			if low >= 20 && v < 0.15*low {
+				d.zero++
+			} else {
+				if d.open["drop"] == nil {
+					d.lull = max(d.lull, d.zero)
+				}
+				d.zero = 0
+			}
+			if t%(6*60) == 0 && d.lull > 0 {
+				d.lull--
+			}
+			// Quiet minutes are normal on a small site. A run of them only means
+			// something if about 15 visitors should have come by, and if it is
+			// well beyond the quiet spells this site usually has.
+			if d.open["drop"] != nil && d.zero > 0 || d.zero >= 3 && float64(d.zero)*median(d.metrics[1].recent) >= 15 && d.zero >= 2*d.lull+2 {
+				title := "Traffic dropped sharply"
+				if v == 0 {
+					title = "Traffic stopped"
+				}
+				hit["drop"] = true
+				a := e.raise(s, d, "drop", t, Alert{Rules: []string{"drop"}, Kind: "drop", Metric: "requests", Severity: "critical", Title: title, Peak: v, Expected: exp,
+					Detail: fmt.Sprintf("%s requests/min, when about %s is normal at this time.", num(v), num(exp)),
+					Advice: "Check that the site is reachable, that DNS and certificates are valid, and that the server is still writing this log."})
+				if a.Start == t*minuteMS {
+					a.Start = (t - int64(d.zero) + 1) * minuteMS
+				}
+			}
+		}
+		// An incident must not become the new normal, unless it lasts hours.
+		if (d.open[x.key] != nil || hot || x.prevHot || x.key == "requests" && d.zero > 0) && x.frozen < 120 {
+			x.frozen++
+			if x.hist != nil {
+				x.hist[((t%(seasonal*day))+seasonal*day)%(seasonal*day)] = float32(math.NaN())
+			}
+		} else {
+			x.push(t, v, known)
+			if d.open[x.key] == nil {
+				x.frozen = 0
+			}
+		}
+	}
+
+	e.stepChanges(s, d, t, m, hit)
+	e.stepRanges(s, d, t, m, hit, partial)
+
+	for i, r := range d.set.Rules {
+		v, known := value(m, r.Metric)
+		if r.Metric == "bytes" {
+			v = math.Round(v*10) / 10
+		}
+		bad := known && (r.Op == ">" && v > r.Value || r.Op == "<" && v < r.Value)
+		if partial {
+			continue
+		}
+		if !bad {
+			d.ruleRun[i] = 0
+			continue
+		}
+		if d.ruleRun[i]++; d.ruleRun[i] >= r.Minutes {
+			k := fmt.Sprintf("rule:%d", i)
+			hit[k] = true
+			e.raise(s, d, k, t, Alert{Kind: "rule", Metric: r.Metric, Severity: r.Severity, Title: r.Name, Peak: v, Expected: r.Value, Evidence: e.evidence(m, r.Metric),
+				Detail: fmt.Sprintf("Your rule %s %s %s held for %d min; latest value %s.", metricName(r.Metric), r.Op, num(r.Value), r.Minutes, num(v)),
+				Advice: "This is one of your own rules. Change it in Settings if it is too noisy."})
+		}
+	}
+
+	if partial {
+		return
+	}
+	for k, a := range d.open {
+		if hit[k] {
+			continue
+		}
+		wait := 5
+		if k == "blacklist" {
+			wait = 60 // these come back all day; one alert is enough
+		}
+		if a.quiet++; a.quiet >= wait {
+			a.Open = false
+			delete(d.open, k)
+		}
+	}
+	if m != nil && m.Uniq > 0 && d.open["requests"] == nil {
+		d.reqs += (float64(m.Req) - d.reqs) / 300
+		d.guests += (float64(m.Uniq) - d.guests) / 300
+	}
+	d.next = t + 1
+}
+
+func metricName(k string) string {
+	return map[string]string{"requests": "requests/min", "visitors": "visitors/min", "bytes": "MB/min", "error4_pct": "4xx %", "error5_pct": "5xx %",
+		"p95_ms": "95th percentile ms", "logins": "login attempts/min", "attacks": "attack requests/min", "odd_queries": "unusual queries/min", "wrong_tech": "technology mismatches/min", "nonget_pct": "non-GET %"}[k]
+}
+
+func (e *Engine) stepClients(s *Source, d *detector, t int64, m *Minute, hit map[string]bool, partial bool) {
+	if m == nil {
+		return
+	}
+	for _, row := range m.ipRows() {
+		if d.trust.has(row.K) {
+			continue
+		}
+		if list := e.black.Load().find(row.K); list != "" {
+			e.blacklisted(s, d, t, row, list, hit)
+		}
+		w := d.ips[row.K]
+		if w == nil {
+			w = &ipWin{since: t}
+			d.ips[row.K] = w
+		}
+		w.last = t
+		i := t % ipWindow
+		w.at[i], w.st[i] = t, row.IPStat
+		var sum IPStat
+		for j := range w.at {
+			if w.at[j] > t-ipWindow && w.at[j] <= t {
+				sum.merge(&w.st[j])
+			}
+		}
+		e.judge(s, d, t, m, row, w, &sum, hit)
+		if !partial {
+			if w.rate == 0 {
+				w.rate = float64(row.Req)
+			}
+			w.rate += (float64(row.Req) - w.rate) / 30
+		}
+	}
+	if !partial && t%10 == 0 {
+		for k, w := range d.ips {
+			if t-w.last > 60 {
+				delete(d.ips, k)
+			}
+		}
+	}
+	// Sensitive files that were actually served.
+	if m.Attack == 0 {
+		return
+	}
+	tm := m.D
+	if m.m != nil {
+		tm = m.m.compact(40, nil)
+	}
+	catchAll := false // the site answers 200 to anything
+	for i := range tm.IPs {
+		x := &tm.IPs[i]
+		catchAll = catchAll || x.AttackOK >= 3 && !x.OKVaries
+	}
+	for _, p := range tm.Paths {
+		if p.ProbeOK == 0 || catchAll || !secretFile(p.K) {
+			continue
+		}
+		k := "exposure:" + p.K
+		hit[k] = true
+		if d.pathOK[k] && d.open[k] == nil {
+			continue // reported once already
+		}
+		d.pathOK[k] = true
+		e.raise(s, d, k, t, Alert{Rules: []string{"exposure"}, Kind: "exposure", Metric: "attacks", Severity: "critical", Path: p.K, Title: "Sensitive file may be public", Peak: float64(p.ProbeOK),
+			Detail:   fmt.Sprintf("%s was requested and the server answered with success.", p.K),
+			Evidence: []string{fmt.Sprintf("%d successful downloads in one minute, %s sent", p.ProbeOK, size(p.Bytes))},
+			Advice:   "Open this address yourself. If it shows real content, block it, then change any password or key it contains."})
+	}
+}
+
+// secretFile is the part of the probe list that is always bad to serve.
+func secretFile(path string) bool {
+	p := strings.ToLower(path)
+	for _, x := range []string{"/.env", "/.git", "/.svn/", "/.aws/", "/.ssh/", "/.htpasswd", "/wp-config", "/config.php.", "/id_rsa", "/web.config", "/docker-compose.y", "/actuator/env", "/actuator/heapdump", ".sql", ".bak", "/backup.", "/database.zip", "/dump.gz", "/www.zip", "/site.zip",
+		"/id_dsa", "/id_ecdsa", "/id_ed25519", "/.npmrc", "/.pypirc", "/.netrc", "/.pgpass", "/.my.cnf", "/.dockercfg", "/.docker/", "/.kube/", "/.azure/", "/.config/gcloud", "/.boto", "/.s3cfg", "/credentials.", "/service-account.json", "/serviceaccountkey.json", "/secrets.", "/privkey", "/private.key", "/server.key", "/.bash_history", "/.mysql_history",
+		"/appsettings.", "/connectionstrings.config", "/web-inf/", "/application.properties", "/application.yml", "/config/database.yml", "/config/master.key", "/secret_token.rb", "/local_settings.py", "/settings.py", "/parameters.yml", "/app/etc/", "/sftp-config.json", "/.ftpconfig", ".tfstate", ".tfvars", ".sqlite", ".mdb", ".kdbx", ".pfx", ".p12", ".jks", ".ppk", ".dump", "/heapdump", "/laravel.log", "/wwwroot.zip", "/public_html.zip", "/htdocs.zip"} {
+		if strings.Contains(p, x) {
+			return true
+		}
+	}
+	return false
+}
+
+func size(b int64) string {
+	switch {
+	case b >= 1e9:
+		return fmt.Sprintf("%.1f GB", float64(b)/1e9)
+	case b >= 1e6:
+		return fmt.Sprintf("%.1f MB", float64(b)/1e6)
+	case b >= 1e3:
+		return fmt.Sprintf("%.0f KB", float64(b)/1e3)
+	}
+	return fmt.Sprintf("%d bytes", b)
+}
+
+// judge combines everything one client did into a single incident.
+func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w *ipWin, sum *IPStat, hit map[string]bool) {
+	set := &d.set
+	sig := map[string]uint32{}
+	for i, n := range parse.ThreatNames {
+		lim := uint32(set.AttackHits)
+		if n.T == parse.Probe || n.T == parse.Tool {
+			lim = max(lim*4, 10) // everyone gets a few of these
+		} else if n.T == parse.Odd {
+			lim = uint32(set.OddQueries)
+		} else if n.T == parse.Verb {
+			lim = uint32(set.OddMethods)
+		} else if n.T == parse.Alien {
+			lim = uint32(set.WrongTech)
+		}
+		if n.T == parse.Shift || n.T == parse.Pair || set.tuning(n.Key).Off {
+			continue // these have alerts of their own
+		}
+		if sum.Threat[i] >= lim {
+			sig[n.Name] = sum.Threat[i]
+		}
+	}
+	if sum.Login >= uint32(set.LoginAttempts) && !set.tuning("guessing").Off {
+		sig["Password guessing"] = sum.Login
+	}
+	if sum.N404 >= uint32(set.NotFound) && sum.N404*2 > sum.Req && !set.tuning("scanning").Off {
+		sig["Scanning for pages"] = sum.N404
+	}
+	if row.Req >= uint32(set.FloodPerMin) && !set.tuning("flood").Off {
+		usual := t-w.since >= 30 && float64(row.Req) < 3*w.rate
+		proxy := row.Req*100 >= m.Req*95 && t-d.first < 30 // everything comes through one address
+		if !usual && !proxy {
+			sig["Request flood"] = row.Req
+		}
+	}
+	if len(sig) == 0 {
+		return
+	}
+	key := "client:" + row.K
+	if d.open[key] == nil {
+		n := 0
+		for k := range d.open {
+			if strings.HasPrefix(k, "client:") {
+				n++
+			}
+		}
+		if n >= 10 { // a botnet should be one alert, not hundreds
+			hit["distributed"] = true
+			a := e.raise(s, d, "distributed", t, Alert{Rules: []string{"distributed"}, Kind: "client", Metric: "attacks", Severity: "critical", Title: "Attack from many clients at once", Peak: 0,
+				Advice: "Block by behaviour, not by address: rate-limit the targeted pages, or require a challenge in front of them."})
+			if a.signals == nil {
+				a.signals = map[string]uint32{}
+			}
+			a.signals[row.K] = 1
+			a.Peak = float64(len(a.signals))
+			a.Detail = fmt.Sprintf("%d more clients misbehaved while at least 10 others were already being reported.", len(a.signals))
+			a.Evidence = []string{"Most recent: " + row.K}
+			return
+		}
+	}
+	hit[key] = true
+	type kv struct {
+		k string
+		n uint32
+	}
+	order := map[string]int{"Command or code injection": 0, "SQL injection": 1, "Password guessing": 2, "Path traversal": 3, "Cross-site scripting": 4, "Request flood": 5, "Attack tool": 6, "Sensitive file probe": 7, "Unusual query": 8, "Unusual method": 9, "Technology mismatch": 10, "Scanning for pages": 11}
+	a := e.raise(s, d, key, t, Alert{Kind: "client", Metric: "attacks", Severity: "info", Client: row.K})
+	if a.signals == nil {
+		a.signals = map[string]uint32{}
+	}
+	for k, v := range sig {
+		a.signals[k] = max(a.signals[k], v)
+	}
+	var l []kv
+	for k, v := range a.signals {
+		l = append(l, kv{k, v})
+	}
+	sort.Slice(l, func(i, j int) bool { return order[l[i].k] < order[l[j].k] })
+	a.Title = l[0].k + " from " + row.K
+	if len(l) > 1 {
+		a.Title = fmt.Sprintf("%s and %s from %s", l[0].k, lowerFirst(l[1].k), row.K)
+		if len(l) > 2 {
+			a.Title = fmt.Sprintf("%s and %d other signs of attack from %s", l[0].k, len(l)-1, row.K)
+		}
+	}
+	var parts []string
+	for _, x := range l {
+		per := "in 5 min"
+		if x.k == "Request flood" {
+			per = "in 1 min"
+		}
+		parts = append(parts, fmt.Sprintf("%s: %d %s", lowerFirst(x.k), x.n, per))
+	}
+	a.Detail = "At its worst, " + strings.Join(parts, "; ") + "."
+	a.Peak = max(a.Peak, float64(l[0].n))
+	if sum.Sample != "" && (len(a.Evidence) == 0 || sum.AttackOK > 0) {
+		a.Evidence = []string{"Example: " + sum.Sample}
+	}
+	catchAll := sum.AttackOK >= 3 && !sum.OKVaries
+	if sum.AttackOK > 0 && !catchAll {
+		a.Evidence = []string{a.Evidence[0], fmt.Sprintf("%d of its attack requests were answered with success, such as %s", sum.AttackOK, sum.OKSample)}
+	}
+	if a.signals["Unusual method"] > 0 && len(a.Evidence) < 3 && !slices.ContainsFunc(a.Evidence, func(s string) bool { return strings.HasPrefix(s, "Methods") }) {
+		a.Evidence = append(a.Evidence, "Methods it tried: "+sum.Verbs)
+	}
+	if a.signals["Technology mismatch"] > 0 {
+		text := "Asked for " + sum.Asked + ", which this site does not use"
+		if u := s.Stack.uses(t * minuteMS); len(u) > 0 {
+			text += "; it uses " + strings.Join(u, ", ")
+		}
+		text += ". For example " + sum.AskedFor
+		if i := slices.IndexFunc(a.Evidence, func(s string) bool { return strings.HasPrefix(s, "Asked for") }); i >= 0 {
+			if len(text) > len(a.Evidence[i]) {
+				a.Evidence[i] = text
+			}
+		} else if len(a.Evidence) < 4 {
+			a.Evidence = append(a.Evidence, text)
+		}
+	}
+	if sum.OddNote != "" && a.signals["Unusual query"] > 0 && len(a.Evidence) < 3 && !slices.ContainsFunc(a.Evidence, func(s string) bool { return strings.HasPrefix(s, "Unusual") }) {
+		a.Evidence = append(a.Evidence, "Unusual: "+sum.OddNote)
+	}
+	if len(a.Evidence) == 0 {
+		a.Evidence = []string{fmt.Sprintf("%d requests in 5 minutes, %d refused, %d server errors", sum.Req, sum.E4, sum.E5)}
+	}
+	// Each sign is as serious as its rule says; the worst one counts.
+	many := func(k string, limit int) bool { return a.signals[k] >= uint32(limit)*10 }
+	reached := sum.AttackOK > 0 && !catchAll
+	sev := ""
+	a.Rules = a.Rules[:0]
+	for _, x := range l {
+		id := signRule(x.k)
+		a.Rules = append(a.Rules, id)
+		v := set.tuning(id).Severity
+		if v == "" {
+			v = "warning"
+			switch {
+			case x.k == "Technology mismatch":
+				v = "info"
+			case x.k == "Password guessing" && many(x.k, set.LoginAttempts), x.k == "Request flood" && many(x.k, set.FloodPerMin),
+				(x.k == "SQL injection" || x.k == "Command or code injection") && x.n >= 20 && reached:
+				v = "critical"
+			}
+		}
+		sev = worse(sev, v)
+	}
+	if a.judged == "" || ranks[sev] > ranks[a.judged] {
+		a.judged = sev
+	}
+	a.Severity = a.judged
+	switch l[0].k {
+	case "Password guessing":
+		a.Advice = "Block this address, limit login attempts, and check whether any of its logins succeeded."
+	case "Unusual method":
+		a.Advice = "Someone is testing which methods your server accepts. Allow only the ones your site uses; Recommendations has the lines."
+	case "Technology mismatch":
+		a.Advice = "This client is trying attacks for other kinds of site. It is likely harmless if all of them were refused, but block it before it finds one that fits."
+	case "Unusual query":
+		a.Advice = "Compare these with what the page expects. Reject unknown parameters and wrong value types in the application."
+	case "Request flood":
+		a.Advice = "If you do not recognise this client, block it or turn on rate limiting. If you do, add it to trusted addresses."
+	default:
+		a.Advice = "Block this address. Review the requests that were answered with success, because those reached your application."
+	}
+}
+
+func signRule(name string) string {
+	switch name {
+	case "Password guessing":
+		return "guessing"
+	case "Scanning for pages":
+		return "scanning"
+	case "Request flood":
+		return "flood"
+	}
+	for _, t := range parse.ThreatNames {
+		if t.Name == name {
+			return t.Key
+		}
+	}
+	return ""
+}
+
+// blacklisted gathers visits by blacklisted addresses into one alert.
+func (e *Engine) blacklisted(s *Source, d *detector, t int64, row IPRow, list string, hit map[string]bool) {
+	served := row.Req - min(row.E4+row.E5, row.Req)
+	sev := "warning"
+	if served > 0 {
+		sev = "critical"
+	}
+	hit["blacklist"] = true
+	a := e.raise(s, d, "blacklist", t, Alert{Rules: []string{"blacklist"}, Kind: "blacklist", Metric: "requests", Severity: sev, Title: "Blacklisted address visited: " + row.K,
+		Advice: "The monitor only watches; it does not block. Recommendations has the lines that keep these addresses out. If one of them is welcome, take it off the blacklist."})
+	if a.signals == nil {
+		a.signals = map[string]uint32{}
+	}
+	a.signals[row.K] += row.Req
+	n := uint32(0)
+	for _, v := range a.signals {
+		n += v
+	}
+	a.Peak = float64(n)
+	if len(a.signals) == 1 {
+		a.Client = row.K
+		a.Detail = fmt.Sprintf("%s is on %s and sent %s.", row.K, list, count(n, "request"))
+	} else {
+		a.Client = ""
+		a.Title = fmt.Sprintf("%d blacklisted addresses visited", len(a.signals))
+		a.Detail = fmt.Sprintf("Together they sent %s. The latest is on %s.", count(n, "request"), list)
+	}
+	if served > 0 {
+		a.Detail += " At least one was served."
+	}
+	if a.Evidence = nil; len(a.signals) > 1 {
+		for _, kv := range topKV(a.signals, 5) {
+			a.Evidence = append(a.Evidence, "From "+kv.K+", "+count(kv.N, "request"))
+		}
+	} else {
+		a.Evidence = []string{}
+	}
+}
+
+// explained says whether a jump is the work of one client that already has
+// an alert of its own, so that one attacker does not raise four alerts.
+func (d *detector) explained(m *Minute, key string) bool {
+	var total uint32
+	var of func(*IPStat) uint32
+	switch key {
+	case "error4_pct":
+		total, of = m.Class[4], func(s *IPStat) uint32 { return s.E4 }
+	case "logins":
+		total, of = m.Login, func(s *IPStat) uint32 { return s.Login }
+	case "odd_queries":
+		total, of = m.Odd, func(s *IPStat) uint32 { return s.Threat[oddQuery] }
+	case "wrong_tech":
+		total, of = m.Alien, func(s *IPStat) uint32 { return s.Threat[oddTech] }
+	case "nonget_pct":
+		total, of = m.NonGet, func(s *IPStat) uint32 { return s.Login + s.Threat[oddVerb] }
+	case "requests":
+		total, of = m.Req, func(s *IPStat) uint32 { return s.Req }
+	default:
+		return false
+	}
+	var n uint32
+	for _, r := range m.ipRows() {
+		if d.open["client:"+r.K] != nil {
+			n += of(&r.IPStat)
+		}
+	}
+	return n*10 >= total*7
+}
+
+func lowerFirst(s string) string {
+	if len(s) > 1 && s[1] >= 'A' && s[1] <= 'Z' {
+		return s // an abbreviation
+	}
+	return strings.ToLower(s[:1]) + s[1:]
+}
+
+// closable returns the first minute that may still change.
+func (s *Source) closable(now int64) int64 {
+	n := s.newest / minuteMS
+	if len(s.Paths) > 0 && now-s.newest < 6*hourMS {
+		return max(n, (now-5000)/minuteMS) // the clock moves even when traffic stops
+	}
+	return n
+}
+
+// advance runs the detector up to the present.
+func (e *Engine) advance(s *Source) {
+	d := s.det
+	end := s.closable(time.Now().UnixMilli())
+	for d.next < end {
+		// Skip long silences, such as between two unrelated log files.
+		if d.next%60 == 0 && s.hours[d.next/60] == nil {
+			empty := true
+			for i := int64(1); i <= 3 && empty; i++ {
+				empty = s.hours[d.next/60-i] == nil
+			}
+			if empty {
+				n := int64(math.MaxInt64)
+				for h := range s.hours {
+					if h*60 > d.next {
+						n = min(n, h*60)
+					}
+				}
+				if n == math.MaxInt64 {
+					n = end
+				}
+				d.next = max(min(n, end), d.next+1)
+				for _, m := range d.metrics {
+					m.recent, m.frozen, m.prevHot = nil, 0, false
+				}
+				d.zero = 0
+				for k, a := range d.open {
+					a.Open = false
+					delete(d.open, k)
+				}
+				continue
+			}
+		}
+		e.step(s, d, d.next, false)
+	}
+}
+
+// detectAll re-examines the whole history of a source.
+func (e *Engine) detectAll(s *Source) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if s.busy > 0 || s.oldest == 0 {
+		return
+	}
+	known := map[string]bool{}
+	for _, a := range s.alerts {
+		known[a.key+fmt.Sprint(a.Start/hourMS)] = true
+	}
+	s.alerts, s.stale, s.lastRe = nil, false, time.Now()
+	s.det = newDetector(e.set, s.oldest/minuteMS)
+	e.advance(s)
+	if len(s.Paths) == 0 { // nothing more is coming, so judge the last minute too
+		e.step(s, s.det, s.det.next, true)
+		for _, a := range s.det.open {
+			a.Open = false
+		}
+	}
+	for _, a := range s.alerts {
+		if known[a.key+fmt.Sprint(a.Start/hourMS)] {
+			a.told = true
+		}
+	}
+	e.tell(s)
+}
+
+// tell passes on alerts about current traffic, once each.
+func (e *Engine) tell(s *Source) {
+	now := time.Now().UnixMilli()
+	for _, a := range s.alerts {
+		if a.Open && !a.told && now-a.Last < 10*minuteMS && len(s.Paths) > 0 && e.notify != nil {
+			c := *a
+			c.signals = nil
+			c.Evidence = slices.Clone(a.Evidence)
+			c.Places = e.places(a)
+			e.notify(&c)
+		}
+		if a.Open {
+			a.told = true
+		}
+	}
+}
+
+func (e *Engine) detectLive() {
+	e.mu.RLock()
+	var redo []*Source
+	for _, s := range e.sources {
+		if s.busy == 0 && (s.det == nil && s.oldest > 0 || s.stale && time.Since(s.lastRe) > time.Minute) {
+			redo = append(redo, s)
+		}
+	}
+	e.mu.RUnlock()
+	for _, s := range redo {
+		e.settle(s)
+		e.detectAll(s)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, s := range e.sources {
+		if s.busy > 0 || s.det == nil || len(s.Paths) == 0 {
+			continue
+		}
+		e.advance(s)
+		if m := s.minute(s.det.next); m != nil {
+			e.step(s, s.det, s.det.next, true)
+		}
+		e.tell(s)
+	}
+}

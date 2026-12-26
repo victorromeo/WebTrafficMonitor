@@ -1,0 +1,20 @@
+[Unit]
+Description=Web Traffic Monitor
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/bin/wtm --data /var/lib/wtm --follow "/var/log/nginx/access.log*" --name "My site"
+DynamicUser=yes
+SupplementaryGroups=adm
+StateDirectory=wtm
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Offline: only connections from this machine are possible.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
