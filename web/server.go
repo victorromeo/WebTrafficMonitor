@@ -264,7 +264,7 @@ func (s *server) actAdvice(w http.ResponseWriter, r *http.Request) {
 func (s *server) filter(r *http.Request) engine.Filter {
 	q := r.URL.Query()
 	f, t := s.span(r)
-	return engine.Filter{Source: q.Get("source"), IP: strings.TrimSpace(q.Get("ip")), Path: q.Get("path"), Text: q.Get("q"), Method: q.Get("method"), Status: q.Get("status"), Threat: q.Get("threat"), Country: strings.TrimSpace(q.Get("country")), From: f, To: t, Limit: int(num(r, "limit")), Level: q.Get("level")}
+	return engine.Filter{Source: q.Get("source"), IP: strings.TrimSpace(q.Get("ip")), Path: q.Get("path"), Text: q.Get("q"), Method: q.Get("method"), Status: q.Get("status"), Threat: q.Get("threat"), Country: strings.TrimSpace(q.Get("country")), From: f, To: t, Limit: int(num(r, "limit")), Level: q.Get("level"), After: q.Get("after")}
 }
 
 func (s *server) requests(w http.ResponseWriter, r *http.Request) {

@@ -398,6 +398,77 @@ async function adviceView(p) {
     S.settings.dismissed.length ? h('button', { class: 'quiet', onclick: e => act(async () => { await api('advice', { id: '', action: 'restore' }); await refresh(); }, e.target) }, `Bring back ${S.settings.dismissed.length} dismissed`) : '');
 }
 
+// ---- a table without an end ----
+// Rows come in pages from the monitor. Only the rows near the visible part are
+// in the document, and only the pages near them are in memory; the others are
+// read again when somebody scrolls back. A page is kept as the place where it
+// starts, its number of rows and, while it is near, the rows themselves.
+const PAGE = 200, NEAR = 2, SPARE = 8, MAXROWS = 300000; // browsers cannot show much taller tables
+const reached = d => d.requests.length ? d.requests[d.requests.length - 1].t : d.from;
+function endless({ cols, label, first, load, draw, onmove }) {
+  const pages = [{ after: '', start: 0, n: first.requests.length, rows: first.requests, next: first.next, back: reached(first) }];
+  const live = new Map(), open = new Map(), busy = new Set(); // by row, by row, by page
+  let H = 50, failed = '', queued = false;
+  const gap = () => { const td = h('td', { colspan: cols.length }); return [h('tr', { class: 'gap', 'aria-hidden': 'true' }, td), td]; };
+  const [top, topTd] = gap(), [low, lowTd] = gap(), note = h('div', { role: 'status' }), end = h('tr', { class: 'end' }, h('td', { colspan: cols.length }, note));
+  const body = h('tbody', {}, top, low, end), head = h('thead', {}, h('tr', {}, cols.map(([n, w, c]) => h('th', { scope: 'col', class: c, style: w ? { width: w + 'px' } : null }, n))));
+  const box = h('div', { class: 'endless', tabindex: 0, role: 'region', 'aria-label': label, onscroll: soon }, h('table', { 'aria-rowcount': first.partial ? -1 : first.matched + 1 }, head, body));
+  const last = () => pages[pages.length - 1], count = () => last().start + last().n;
+  // Every closed row is H high; an open one adds what its details need.
+  const y = i => { let v = i * H; for (const [j, x] of open) if (j < i) v += x; return v; };
+  const at = v => { let a = 0, b = count(); while (a < b) { const m = (a + b) >> 1; if (y(m + 1) <= v) a = m + 1; else b = m; } return a; };
+  const pageOf = i => { let a = 0, b = pages.length - 1; while (a < b) { const m = (a + b + 1) >> 1; if (pages[m].start <= i) a = m; else b = m - 1; } return a; };
+  function soon() { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; paint(); }); } }
+  function make(i, r) {
+    const tr = r ? h('tr', { class: 'lv' + r.level + ' row1', 'aria-rowindex': i + 2 }, draw(r).map((c, k) => h('td', { class: cols[k][2] }, c))) : h('tr', { class: 'row1 wait', 'aria-rowindex': i + 2 }, h('td', { colspan: cols.length }, 'Loading…'));
+    const d = r && tr.querySelector('details');
+    if (d) { d.open = open.has(i); d.addEventListener('toggle', () => { d.open ? open.set(i, open.get(i) || 0) : open.delete(i); soon(); }); }
+    return { tr, r };
+  }
+  async function fetchPage(k) {
+    const pg = pages[k];
+    if (busy.has(pg)) return;
+    busy.add(pg);
+    try {
+      const d = await load(pg.after);
+      pg.rows = d.requests; pg.back = reached(d); failed = '';
+      // Entries that came in late can move the later pages. Forget those.
+      if (pg.n !== d.requests.length || pg.next !== d.next) { pg.n = d.requests.length; pg.next = d.next; if (pages[k] === pg) pages.length = k + 1; }
+    } catch (e) { failed = e.message; if (!pg.n && pages[k] === pg && k > 0) pages.length = k; }
+    busy.delete(pg); soon();
+  }
+  function paint() {
+    if (!box.isConnected) return;
+    const n = count(), v = Math.max(0, box.scrollTop), a = Math.max(0, at(v) - SPARE), b = Math.min(n, at(v + box.clientHeight) + 1 + SPARE);
+    for (const [i, x] of live) if (i < a || i >= b) { if (x.tr.contains(document.activeElement)) box.focus({ preventScroll: true }); x.tr.remove(); live.delete(i); }
+    const pa = pageOf(a), pb = pageOf(Math.max(a, b - 1));
+    let ref = top;
+    for (let i = a; i < b; i++) {
+      const pg = pages[pageOf(i)], r = pg.rows && pg.rows[i - pg.start];
+      let x = live.get(i);
+      if (!x || x.r !== r) { x?.tr.remove(); live.set(i, x = make(i, r)); }
+      if (ref.nextSibling !== x.tr) ref.after(x.tr);
+      ref = x.tr;
+    }
+    // Measure what is there; text size and zoom change it.
+    let again = false;
+    for (const [i, x] of live) if (!open.has(i)) { const m = x.tr.getBoundingClientRect().height; if (m && Math.abs(m - H) > .05) { H = m; again = true; } break; }
+    for (const [i, x] of live) if (open.has(i) && x.r) { const m = x.tr.getBoundingClientRect().height - H; if (Math.abs(m - open.get(i)) > .5) { open.set(i, m); again = true; } }
+    topTd.style.height = y(a) + 'px'; lowTd.style.height = y(n) - y(b) + 'px'; top.hidden = !a; low.hidden = b >= n;
+    pages.forEach((pg, k) => { if (k < pa - NEAR || k > pb + NEAR) pg.rows = null; });
+    for (let k = Math.max(0, pa - 1); k <= Math.min(pages.length - 1, pb + 1); k++) if (!pages[k].rows && !failed) fetchPage(k);
+    const l = last(), full = n >= MAXROWS;
+    if (l.next && !full && !failed && !busy.has(l) && l.rows && b > n - PAGE / 2) { pages.push({ after: l.next, start: n, n: 0, rows: null, next: '', back: l.back }); fetchPage(pages.length - 1); }
+    note.replaceChildren(...(failed ? [failed + ' ', h('button', { onclick: () => { failed = ''; soon(); } }, 'Try again')]
+      : full ? [`These are the newest ${n0(n)}. Choose an earlier period to see older ones.`]
+      : last().next || busy.has(last()) ? ['Loading older requests, back to ' + fFull.format(last().back) + ' so far…'] : [`That is all: ${n === 1 ? '1 request' : n0(n) + ' requests'}.`]));
+    onmove(at(v), Math.min(n, at(v + box.clientHeight - head.offsetHeight) + 1), n);
+    if (again) soon();
+  }
+  new ResizeObserver(soon).observe(box);
+  return { box, paint, first: () => { box.scrollTop = 0; box.focus({ preventScroll: true }); } };
+}
+
 // ---- requests ----
 const THREATS = [['', 'All requests'], ['any', 'Anything suspicious'], ['sqli', 'SQL injection'], ['xss', 'Cross-site scripting'], ['traversal', 'Path traversal'], ['rce', 'Command or code injection'], ['probe', 'Sensitive file probe'], ['tool', 'Attack tool'], ['query', 'Unusual query'], ['method', 'Unusual method'], ['security', 'Security change'], ['technology', 'Technology mismatch'], ['pair', 'Paired addresses'], ['login', 'Login attempts']];
 let reqGen = 0, choices = null;
@@ -422,17 +493,29 @@ async function requestsView(p) {
     F.some(k => p.get(k)) && h('button', { type: 'button', onclick: () => go('requests', {}) }, 'Clear'));
   const res = h('div'); V.replaceChildren(h('section', { class: 'card' }, form), res);
   res.append(h('div', { class: 'empty' }, 'Searching…'));
-  const d = await api('requests?' + q);
+  const d = await api(`requests?${q}&limit=${PAGE}`);
   const keepF = () => Object.fromEntries(F.map(k => [k, p.get(k)]));
   const rated = h('div', { class: 'legend rate' }, h('button', { class: 'chip', 'aria-pressed': String(!lv), onclick: () => go('requests', { ...keepF(), level: null }) }, 'All ratings'), LEVELS.map(([k, n], i) => h('button', { class: 'chip', 'aria-pressed': String(lv === k), onclick: () => go('requests', { ...keepF(), level: lv === k ? null : k }) }, level(i), h('b', {}, n0(d.levels[i]) + (d.partial ? '+' : '')))));
   if (gen !== reqGen) return;
-  q.set('format', 'csv');
-  res.replaceChildren(h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, d.partial ? `More than ${n0(d.matched)} requests` : d.matched === 1 ? '1 request' : `${n0(d.matched)} requests`), h('span', { class: 'sub small' }, d.matched > d.requests.length ? `Newest ${d.requests.length} shown` : ''),
-    d.requests.length > 0 && h('div', { class: 'right' }, h('a', { href: 'api/requests?' + q, download: 'requests.csv' }, 'Download as CSV'))), rated,
-    d.requests.length ? h('div', { class: 'scroll' }, table(['Rating', 'Time', 'Address', '>Status', '*Request', '>Sent', '>Time taken'], d.requests.map(r => [level(r.level), h('span', { style: { whiteSpace: 'nowrap' } }, fExact.format(r.t)), h('button', { class: 'link', onclick: () => go('requests', { ip: r.ip }) }, r.ip, r.country && h('div', { class: 'sub small' }, r.country), r.user && h('div', { class: 'sub small' }, r.user)), h('span', { class: 'tag' + (r.status >= 500 ? ' bad' : '') }, String(r.status).padStart(3, '0')),
-      h('details', {}, h('summary', { class: 'mono cut' }, r.method + ' ' + r.uri, r.threat.map(t => [' ', h('span', { class: 'tag bad' }, t)])), h('div', { class: 'small', style: { overflowWrap: 'anywhere', padding: '4px 0 6px' } },
-        [['Full request', r.method + ' ' + r.uri], ['Rating', WHY(r)], ['Why it stands out', r.note], ['Browser', r.ua], ['Came from', r.ref], ['Host', r.host], ['Encryption', r.tls], ['Site', S.sources.length > 1 ? r.source : '']].filter(x => x[1]).map(x => h('div', {}, h('span', { class: 'sub' }, x[0] + ': '), x[1])), r.level < 3 && h('div', { class: 'row' }, h('button', { onclick: e => act(() => enlist('black', r.ip), e.target) }, 'Blacklist ' + r.ip), sure('Whitelist ' + r.ip, 'Ignore ' + r.ip + ' from now on?', () => enlist('white', r.ip))), r.level > 2 && h('button', { class: 'quiet', onclick: () => go('lists') }, 'Open Lists'))), bytes(r.bytes), r.ms < 0 ? '' : ms(r.ms)]), r => 'lv' + d.requests[r].level)) : h('div', { class: 'empty' }, 'No stored request matches. Try a longer period or fewer filters.')));
-  for (const t of res.querySelectorAll('td.name')) t.style.minWidth = '260px';
+  q.set('limit', PAGE);
+  const pos = h('span', { class: 'sub small' }), up = h('button', { class: 'quiet', hidden: true, onclick: () => list.first() }, 'Back to newest');
+  const details = r => h('div', { class: 'small', style: { overflowWrap: 'anywhere', padding: '4px 0 6px' } },
+    [['Full request', r.method + ' ' + r.uri], ['Rating', WHY(r)], ['Why it stands out', r.note], ['User', r.user], ['Browser', r.ua], ['Came from', r.ref], ['Host', r.host], ['Encryption', r.tls], ['Site', S.sources.length > 1 ? r.source : '']].filter(x => x[1]).map(x => h('div', {}, h('span', { class: 'sub' }, x[0] + ': '), x[1])),
+    r.level < 3 && h('div', { class: 'row' }, h('button', { onclick: e => act(() => enlist('black', r.ip), e.target) }, 'Blacklist ' + r.ip), sure('Whitelist ' + r.ip, 'Ignore ' + r.ip + ' from now on?', () => enlist('white', r.ip))), r.level > 2 && h('button', { class: 'quiet', onclick: () => go('lists') }, 'Open Lists'));
+  const list = d.requests.length > 0 && endless({
+    label: 'Requests, newest first', first: d, load: after => api(`requests?${q}&after=${encodeURIComponent(after)}`),
+    cols: [['Rating', 186], ['Time', 136], ['Address', 158], ['Status', 62, 'n'], ['Request', 0, 'name'], ['Sent', 80, 'n'], ['Time taken', 92, 'n']],
+    draw: r => [level(r.level), h('span', { class: 'cut' }, fExact.format(r.t)), [h('button', { class: 'link cut', title: r.ip, onclick: () => go('requests', { ip: r.ip }) }, r.ip), h('div', { class: 'sub small cut' }, [r.country, r.user].filter(Boolean).join(', ') || '\u00a0')],
+      h('span', { class: 'tag' + (r.status >= 500 ? ' bad' : '') }, String(r.status).padStart(3, '0')),
+      // The details are only built when somebody opens them.
+      h('details', { ontoggle: e => { const t = e.target; if (t.open && t.children.length < 2) t.append(details(r)); } }, h('summary', { class: 'mono cut' }, r.method + ' ' + r.uri.slice(0, 400), r.threat.map(t => [' ', h('span', { class: 'tag bad' }, t)]))), bytes(r.bytes), r.ms < 0 ? '' : ms(r.ms)],
+    onmove: (a, b, n) => { const s = `${n0(a + 1)} to ${n0(b)}`; if (pos.textContent !== s) pos.textContent = s; up.hidden = a < 20; },
+  });
+  const csv = new URLSearchParams(q); csv.delete('limit'); csv.set('format', 'csv');
+  res.replaceChildren(h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, d.partial ? `More than ${n0(d.matched)} requests` : d.matched === 1 ? '1 request' : `${n0(d.matched)} requests`), pos, up,
+    list && h('div', { class: 'right' }, h('a', { href: 'api/requests?' + csv, download: 'requests.csv' }, 'Download as CSV'))), rated,
+    list ? list.box : h('div', { class: 'empty' }, d.next ? 'Nothing found yet. The search stopped after a few seconds; choose a shorter or earlier period.' : 'No stored request matches. Try a longer period or fewer filters.')));
+  if (list) list.paint();
 }
 
 // ---- sources ----

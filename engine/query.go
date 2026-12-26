@@ -4,8 +4,11 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -468,6 +471,7 @@ type Filter struct {
 	Limit                                          int
 	Level                                          string // "", ok, potential, suspicious, blacklisted, whitelisted or risky
 	Country                                        string // code or name
+	After                                          string // Found.Next of the page before
 	where                                          func(string) bool
 	net                                            ipSet
 }
@@ -501,6 +505,41 @@ type Found struct {
 	Levels   [nLevels]int64 `json:"levels"`  // of the matching requests, before the level filter
 	Partial  bool           `json:"partial"` // stopped early; there may be more
 	From     int64          `json:"from"`    // how far back the search got
+	Next     string         `json:"next"`    // where the next page starts, empty at the end
+}
+
+// spot is a request's place in the list: newest first, then by source, then
+// in the order it was stored. Stored hours only grow at their end, so a place
+// stays valid while new requests come in.
+type spot struct {
+	t   int64
+	src string
+	ord int64
+}
+
+func (a spot) compare(b spot) int {
+	return cmp.Or(cmp.Compare(b.t, a.t), cmp.Compare(a.src, b.src), cmp.Compare(a.ord, b.ord))
+}
+
+func (a spot) String() string { return fmt.Sprintf("%d_%d_%s", a.t, a.ord, a.src) }
+
+func parseSpot(s string) (m spot, err error) {
+	p := strings.SplitN(s, "_", 3)
+	if len(p) == 3 {
+		m.src = p[2]
+		if m.t, err = strconv.ParseInt(p[0], 10, 64); err == nil {
+			m.ord, err = strconv.ParseInt(p[1], 10, 64)
+		}
+	}
+	if len(p) != 3 || err != nil {
+		return m, fmt.Errorf("%q is not a place in the list", s)
+	}
+	return m, nil
+}
+
+type listed struct {
+	spot
+	q Request
 }
 
 func toRequest(src, country string, r *parse.Record) Request {
@@ -572,10 +611,20 @@ func (f *Filter) wants(l int) bool {
 func containsFold(s, lower string) bool { return strings.Contains(strings.ToLower(s), lower) }
 
 // Search reads stored requests hour by hour, newest first, and gives up
-// after a few seconds so the interface stays responsive.
+// after a few seconds so the interface stays responsive. The first page also
+// counts what matches; the pages after it only read as far as they need.
 func (e *Engine) Search(f Filter) (Found, error) {
 	if f.Limit <= 0 || f.Limit > 100_000 {
 		f.Limit = 200
+	}
+	var after spot
+	first := f.After == ""
+	if !first {
+		var err error
+		if after, err = parseSpot(f.After); err != nil {
+			return Found{}, err
+		}
+		f.To = min(f.To, after.t+1)
 	}
 	f.Text = strings.ToLower(f.Text)
 	if f.Level != "" && f.Level != "risky" && !slices.Contains(Levels, f.Level) {
@@ -630,56 +679,115 @@ func (e *Engine) Search(f Filter) (Found, error) {
 	slices.Reverse(keys)
 	out := Found{Requests: []Request{}, From: f.From}
 	stop := time.Now().Add(6 * time.Second)
+	var last spot
 	for _, k := range keys {
-		if time.Now().After(stop) || len(out.Requests) >= f.Limit && out.Matched > int64(f.Limit)*50 {
+		full := len(out.Requests) >= f.Limit
+		if time.Now().After(stop) || full && (!first || out.Matched > int64(f.Limit)*50) {
 			out.Partial = true
 			out.From = (k + 1) * hourMS
+			if !full { // go on with this hour, whatever was found before it
+				last = spot{t: out.From - 1}
+			}
 			break
 		}
-		var got []Request
+		var got []listed
+		room, floor := f.Limit-len(out.Requests), int64(math.MinInt64)
 		for _, p := range by[k] {
-			take := func(r *parse.Record) bool {
-				if f.match(r) {
-					l := rt.level(r.IP, r.Threat, r.Time)
-					out.Levels[l]++
-					if !f.wants(l) {
-						return true
-					}
-					out.Matched++
-					q := toRequest(p.s.Name, place(e.country(r.IP)), r)
-					q.Level, q.List = l, rt.who(r.IP).black
-					got = append(got, q)
-					// Keep memory bounded: only the newest can be shown.
-					if len(got) > 4*f.Limit+10_000 {
-						newestFirst(got)
-						got = got[:f.Limit]
-					}
+			take := func(m spot, r *parse.Record) {
+				if !first && (r.Time < floor || m.compare(after) <= 0) || !f.match(r) {
+					return
 				}
-				return true
+				l := rt.level(r.IP, r.Threat, r.Time)
+				out.Levels[l]++
+				if !f.wants(l) {
+					return
+				}
+				out.Matched++
+				if room == 0 || r.Time < floor {
+					return
+				}
+				q := toRequest(p.s.Name, place(e.country(r.IP)), r)
+				q.Level, q.List = l, rt.who(r.IP).black
+				got = append(got, listed{m, q})
+				// Keep memory bounded: only the newest can be shown.
+				if len(got) > 2*room+2000 {
+					inOrder(got)
+					clear(got[room:])
+					got = got[:room]
+					floor = got[room-1].t
+				}
 			}
-			if p.n > 0 {
-				if _, err := readSegment(p.path, p.n, take); err != nil {
-					return out, fmt.Errorf("reading stored requests: %w", err)
+			// A request's place is its block's offset and its number in it.
+			// What waits in memory becomes the next block of the file.
+			read := func(at int64, b []byte) (timeRange, error) {
+				t := timeRange{math.MaxInt64, math.MinInt64}
+				for n := int64(0); len(b) > 0; n++ {
+					var r parse.Record
+					var err error
+					if b, err = decodeRec(b, &r); err != nil {
+						return t, err
+					}
+					t.from, t.to = min(t.from, r.Time), max(t.to, r.Time)
+					take(spot{r.Time, p.s.ID, at<<24 | n}, &r)
 				}
+				return t, nil
 			}
-			for b := p.pend; len(b) > 0; {
-				var r parse.Record
-				var err error
-				if b, err = decodeRec(b, &r); err != nil {
-					break
-				}
-				take(&r)
+			read(p.n, p.pend)
+			if p.n == 0 {
+				continue
+			}
+			err := e.eachBlock(p.path, p.n, func(t timeRange) bool {
+				return t.to >= f.From && t.from < f.To && (first || t.to >= floor)
+			}, read)
+			if err != nil {
+				return out, fmt.Errorf("reading stored requests: %w", err)
 			}
 		}
-		newestFirst(got)
-		if room := f.Limit - len(out.Requests); len(got) > room {
-			got = got[:max(room, 0)]
+		inOrder(got)
+		if len(got) > room {
+			got = got[:room]
 		}
-		out.Requests = append(out.Requests, got...)
+		for _, g := range got {
+			out.Requests = append(out.Requests, g.q)
+			last = g.spot
+		}
+	}
+	if out.Partial || out.Matched > int64(len(out.Requests)) {
+		out.Next = last.String()
 	}
 	return out, nil
 }
 
-func newestFirst(a []Request) {
-	slices.SortStableFunc(a, func(x, y Request) int { return cmp.Compare(y.T, x.T) })
+// eachBlock reads the blocks of a segment, newest first. It passes over those
+// whose times are known from before and not wanted.
+func (e *Engine) eachBlock(path string, n int64, wanted func(timeRange) bool, read func(at int64, b []byte) (timeRange, error)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	l, err := blocks(f, n)
+	if err != nil {
+		return err
+	}
+	for _, b := range slices.Backward(l) {
+		k := blockKey{path, b}
+		if t, ok := e.times.get(k); ok && !wanted(t) {
+			continue
+		}
+		d, err := readBlock(f, b)
+		if err != nil {
+			return err
+		}
+		t, err := read(b.at, d)
+		if err != nil {
+			return err
+		}
+		e.times.put(k, t)
+	}
+	return nil
+}
+
+func inOrder(a []listed) {
+	slices.SortFunc(a, func(x, y listed) int { return x.compare(y.spot) })
 }
