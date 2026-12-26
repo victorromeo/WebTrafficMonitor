@@ -143,8 +143,16 @@ Edit the paths in `wtm.service`, then:
 
 Needs Go 1.24 or later, and no network access.
 
+    make          # build the program and run the tests
+    make test     # only the tests
+    make check    # also check formatting and likely mistakes
+    make dist     # packages for Windows, macOS and Linux, in dist/
+    make help     # everything else
+
+Without `make`, for example on Windows:
+
+    go build -o wtm.exe .
     go test ./...
-    go build -o wtm .
 
 Third-party data in the program is listed in `THIRD-PARTY.md`.
 
