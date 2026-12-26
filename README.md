@@ -76,6 +76,8 @@ Every request, live or past, has a rating with its own colour and symbol:
 
 A rating is about the address, and offices, schools and mobile networks share addresses, so "potentially suspicious" is a hint, not a verdict.
 
+The table under **Requests** goes on for as long as you scroll. It only keeps the rows near the ones you are looking at, so memory stays low however far you go. It stops at 300,000 requests, which is about as tall as browsers can show; choose an earlier period to see older ones.
+
 ## Whitelist and blacklist
 
 Manage both under **Lists**: add, edit and remove addresses, ranges (`a - b`) and CIDR blocks, each with a note. Alerts and requests also have buttons for it.

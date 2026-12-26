@@ -191,3 +191,13 @@ td.marked .bar { grid-column: 2; }
 .entries .place { margin-bottom: 0; }
 .grow1 { flex: 1; }
 .lists ~ .card table { min-width: 860px; }
+.endless { overflow: auto; overflow-anchor: none; margin: 0 -8px; max-height: max(360px, calc(100dvh - 130px)); }
+.endless table { table-layout: fixed; min-width: 1010px; border-collapse: separate; border-spacing: 0; }
+.endless thead th { position: sticky; top: 0; z-index: 2; background: var(--surface); }
+.endless .row1 > td { height: 50px; overflow: hidden; }
+.endless .gap > td { padding: 0; border: 0; }
+.endless .wait > td, .endless .end > td { color: var(--ink2); }
+.endless .end > td { padding: 14px 8px; border: 0; }
+.endless .end div { position: sticky; left: 8px; width: fit-content; max-width: min(900px, calc(100vw - 60px)); }
+.endless td.name { max-width: none; width: auto; }
+@media (max-width: 700px) { .endless table { min-width: 860px; } .endless th:first-child { width: 58px !important; } .endless .sev.lv { font-size: 0; } }

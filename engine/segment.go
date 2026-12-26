@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"sync"
 
 	"webtrafficmonitor/parse"
 )
@@ -141,4 +142,75 @@ func readSegment(path string, n int64, fn func(*parse.Record) bool) (int64, erro
 		}
 		good += int64(size) + 8
 	}
+}
+
+// block is where a block of requests is in its segment.
+type block struct {
+	at   int64
+	size uint32
+	sum  uint32
+}
+
+// blockKey identifies a block even if its segment was deleted and made again.
+type blockKey struct {
+	path string
+	block
+}
+
+type timeRange struct{ from, to int64 } // both included
+
+// blocks lists the blocks in the first n bytes without reading them.
+func blocks(f *os.File, n int64) (l []block, err error) {
+	var hdr [8]byte
+	for at := int64(0); at < n; {
+		if _, err := f.ReadAt(hdr[:], at); err != nil {
+			return l, errCorrupt
+		}
+		b := block{at, binary.LittleEndian.Uint32(hdr[:]), binary.LittleEndian.Uint32(hdr[4:])}
+		at += 8 + int64(b.size)
+		if b.size > 64<<20 || at > n {
+			return l, errCorrupt
+		}
+		l = append(l, b)
+	}
+	return l, nil
+}
+
+// readBlock returns the encoded requests of a block.
+func readBlock(f *os.File, b block) ([]byte, error) {
+	z := make([]byte, b.size)
+	if _, err := f.ReadAt(z, b.at+8); err != nil || crc32.ChecksumIEEE(z) != b.sum {
+		return nil, errCorrupt
+	}
+	d, err := io.ReadAll(flate.NewReader(bytes.NewReader(z)))
+	if err != nil {
+		return nil, errCorrupt
+	}
+	return d, nil
+}
+
+// maxRanges bounds the memory for remembered block times.
+const maxRanges = 20_000
+
+// blockTimes remembers from when to when the requests of a block are, so a
+// search that goes on from an earlier page can pass over most blocks.
+type blockTimes struct {
+	mu sync.Mutex
+	m  map[blockKey]timeRange
+}
+
+func (t *blockTimes) get(k blockKey) (timeRange, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.m[k]
+	return r, ok
+}
+
+func (t *blockTimes) put(k blockKey, r timeRange) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.m == nil || len(t.m) >= maxRanges {
+		t.m = map[blockKey]timeRange{}
+	}
+	t.m[k] = r
 }

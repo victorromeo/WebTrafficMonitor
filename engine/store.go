@@ -103,6 +103,7 @@ type Engine struct {
 	blackStamp string
 	sealer     *sealing
 	suspects   map[string][]mark // by address
+	times      blockTimes
 	chainHead  chainHead
 	geoStamp   string // the installed file last read
 	geoFixed   bool   // set by the demo
