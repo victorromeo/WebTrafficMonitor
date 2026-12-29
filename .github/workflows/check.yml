@@ -26,6 +26,12 @@ jobs:
           git fetch -q --depth=1 origin "$REF"
           git checkout -q FETCH_HEAD
           git log -1 --format='%H %s'
+          # The macOS machines hold Go outside the PATH; take the newest.
+          if ! command -v go; then
+            GOBIN=$(ls -d "$RUNNER_TOOL_CACHE"/go/*/*/bin | sort -V | tail -1)
+            echo "$GOBIN" >> "$GITHUB_PATH"
+            PATH="$GOBIN:$PATH"
+          fi
           go version
       - name: Check
         if: runner.os != 'Windows'
