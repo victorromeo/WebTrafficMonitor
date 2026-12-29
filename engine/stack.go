@@ -17,6 +17,34 @@ type Stack struct {
 	Home    []int64 // recent sizes of the front page
 	Techs   map[string]*TechUse
 	Files   map[string]*FileUse
+	same    sameSizes
+}
+
+// sameSizes finds the page a site sends for addresses that do not exist, if
+// it answers those with success: answers of one size to requests for files
+// that have nothing in common.
+type sameSizes map[int64][]uint32
+
+const catchAllPages = 3 // different files with one size before it counts
+
+func (m sameSizes) note(size int64, path string) {
+	if l := m[size]; len(l) < catchAllPages {
+		if len(m) >= 500 {
+			clear(m)
+		}
+		m[size] = note(l, uint32(hash64(parse.PageName(path))), catchAllPages)
+	}
+}
+
+func (m sameSizes) has(size int64) bool { return len(m[size]) >= catchAllPages }
+
+func (m sameSizes) any() bool {
+	for _, l := range m {
+		if len(l) >= catchAllPages {
+			return true
+		}
+	}
+	return false
 }
 
 // TechUse is what happened to requests for one technology.
@@ -47,6 +75,22 @@ func (u *TechUse) used(now int64) bool {
 // application in the browser send it for every address, .php included.
 func (st *Stack) fallback(r *parse.Record) bool {
 	return r.Bytes > 0 && slices.Contains(st.Home, r.Bytes)
+}
+
+// landed says whether an attack that needs no second try was answered with
+// success, by something other than the page the site sends for everything.
+func (st *Stack) landed(r *parse.Record) bool {
+	if r.Threat&parse.RCE == 0 || r.Status < 200 || r.Status > 299 {
+		return false
+	}
+	if r.Path == "/" || r.Status != 200 {
+		return true
+	}
+	if st.same == nil {
+		st.same = sameSizes{}
+	}
+	st.same.note(r.Bytes, r.Path)
+	return !st.fallback(r) && !st.same.has(r.Bytes)
 }
 
 // named says whether the user listed a technology, or a product built on it.
@@ -83,7 +127,7 @@ func (st *Stack) check(r *parse.Record, known []string) string {
 	st.N++
 	st.Clients = note(st.Clients, client, stackPeople)
 	served := r.Status >= 200 && r.Status < 300 || r.Status == 304
-	if r.Path == "/" && r.Status == 200 && r.Method == "GET" && r.Bytes > 0 && !slices.Contains(st.Home, r.Bytes) {
+	if r.Path == "/" && r.Query == "" && r.Status == 200 && r.Method == "GET" && r.Bytes > 0 && !slices.Contains(st.Home, r.Bytes) {
 		if len(st.Home) >= 8 {
 			st.Home = st.Home[1:]
 		}

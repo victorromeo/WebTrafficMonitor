@@ -26,6 +26,8 @@ type Record struct {
 	Note      string // why the query is unusual
 	Change    string // which security habit the request breaks
 	TLS       TLS
+	Unproxied bool   // the forwarded address was ignored, because it did not come from a known proxy
+	forwarded string // X-Forwarded-For, until the address of the connection is known
 }
 
 // TLS is how the connection was encrypted.
@@ -144,14 +146,6 @@ func cleanIP(s string) string {
 	return s
 }
 
-// firstForwarded returns the first (client) address of an X-Forwarded-For list.
-func firstForwarded(s string) string {
-	if i := strings.IndexByte(s, ','); i >= 0 {
-		s = s[:i]
-	}
-	return cleanIP(strings.TrimSpace(s))
-}
-
 func finish(r *Record) bool {
 	return r.Time > 0 && r.IP != "" && r.Status >= 0 && r.Status < 1000
 }
@@ -242,6 +236,9 @@ func parseCLFTime(s string) int64 {
 		rest = strings.TrimLeft(rest[1:], "0123456789")
 	}
 	rest = strings.TrimSpace(rest)
+	if strings.ContainsAny(rest, "[]") {
+		return 0
+	}
 	if len(rest) == 5 && (rest[0] == '+' || rest[0] == '-') {
 		oh, _ := atoi(rest[1:3])
 		om, _ := atoi(rest[3:5])

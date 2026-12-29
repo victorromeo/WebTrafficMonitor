@@ -88,10 +88,21 @@ func (e *Engine) findSuspects() {
 type sealing struct {
 	country func(string) string
 	keep    func(string) bool
+	listed  func(string) bool // on the blacklist: always kept
+}
+
+// passing is for a minute that stays open, so nothing has to be counted
+// for later.
+func (s *sealing) passing() *sealing {
+	if s == nil {
+		return nil
+	}
+	return &sealing{nil, s.keep, s.listed}
 }
 
 func (e *Engine) sealing() *sealing {
-	return &sealing{e.country, func(ip string) bool { return e.suspects[ip] != nil || e.black.Load().find(ip) != "" || e.white.has(ip) }}
+	listed := func(ip string) bool { return e.black.Load().find(ip) != "" }
+	return &sealing{e.country, func(ip string) bool { return e.suspects[ip] != nil || e.white.has(ip) || listed(ip) }, listed}
 }
 
 type charge struct {

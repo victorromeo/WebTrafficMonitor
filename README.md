@@ -37,13 +37,18 @@ Recognised automatically: Nginx, Apache, LiteSpeed, Lighttpd and Tomcat (common 
 
 For another layout, paste your Nginx `log_format` or Apache `LogFormat` string as the format.
 
+### Behind a proxy or CDN
+
+It is best to let the web server log the visitor's address; Recommendations has the lines. If your log carries `X-Forwarded-For` instead, tick **Behind a proxy** or start with `--proxies 10.0.0.2,203.0.113.0/24`, naming the machines in front of your server. A visitor can write anything into this header, so the monitor reads it from the end and only believes entries that your own proxies wrote. With `--behind-proxy` alone, those are proxies on private addresses. **Changed in 1.4:** if your proxies or CDN have public addresses, you now have to name them.
+
 ## What raises an alert
 
 | Alert | What it looks for |
 |---|---|
-| Spikes | Requests, visitors, bandwidth, 4xx, 5xx, response time, logins or unusual queries far above the last hour and, after two days, above the same time on earlier days |
+| Spikes | Requests, visitors, bandwidth, 4xx, 5xx, response time, logins, attack requests or unusual queries far above the last hour and, after two days, above the same time on earlier days |
 | Traffic stopped | A silence much longer than this site usually has |
-| Attacks by one client | SQL injection, cross-site scripting, path traversal, command injection, probing for secrets, attack tools, password guessing, scanning, floods |
+| Attacks by one client | SQL and NoSQL injection, cross-site scripting, path traversal, requests aimed at internal addresses, command and template injection, known attacks on products such as SharePoint or Confluence, probing for secrets, attack tools, password guessing, scanning, floods. Adds up over 5 minutes and over 24 hours |
+| Unreadable lines | Log lines that do not fit the format, which a visitor may cause on purpose to hide |
 | Unusual query | Parameters or values that do not fit what each page normally receives |
 | Unusual method | Methods the site or page does not use, refused methods, and shifts in the mix of methods |
 | Security change | A protected page answered without sign-in, a page accepting a new method, weaker or no encryption, an account used from a new network and browser at once |
@@ -53,7 +58,7 @@ For another layout, paste your Nginx `log_format` or Apache `LogFormat` string a
 | Blacklisted address | A visit from an address on your blacklist |
 | Config file | A watched file changed, appeared or disappeared |
 | Assembly | An unsigned `.dll` or `.exe`, or one altered after signing |
-| Sensitive file | A file such as `.env` or a database dump that was served |
+| Sensitive file | A file such as `.env` or a database dump that was served, or a page named like a known web shell that answered |
 | Your own rules | Any measure above or below a limit you set |
 
 Alerts have three severities: **Critical** (red octagon) needs action now, **Issue** (orange triangle) deserves a look, and **Risk** (blue diamond) is worth knowing and often harmless.
@@ -61,6 +66,8 @@ Alerts have three severities: **Critical** (red octagon) needs action now, **Iss
 Under **Settings, Detection rules** every rule can be switched off, given a fixed severity, and tuned with its own limit or sensitivity. Rules that look at single requests can leave out pages, for example a search page that legitimately receives SQL words. Saving examines the stored history again and shows how the number of alerts changed. Left-out pages apply to requests read from then on. When one alert has several causes, the most severe rule counts.
 
 Alerts appear in the dashboard, optionally as browser notifications, and are added to `alerts.jsonl` in the data folder. To act on them, start the monitor with `--on-alert /path/to/program`. The program receives the alert as JSON on standard input, and `WTM_TITLE`, `WTM_SEVERITY` and `WTM_SOURCE` as environment variables.
+
+If an incident gets worse, it is passed on again with the same `id`, a higher `grade` and `"update": true`. If you had marked it as handled, it opens again.
 
 ## Ratings of requests
 
@@ -120,6 +127,7 @@ The **Recommendations** page proposes changes based on the last seven days: sett
 ## What it cannot see
 
 - Anything the log leaves out: request bodies, response headers, and usually TLS versions and response times until you log them. The first recommendations cover this.
+- Attacks without a recognisable form. The monitor knows many disguises, but no list is complete, and the one of attacks on products is as old as the program. "No alerts" does not prove that nothing happened.
 - An attacker who changes address on every request and never repeats a page. Only the overall counts would show it.
 - Learning takes time. Spikes need 15 minutes of history, daily patterns two full days, and query and access habits a few hundred requests a page. Importing older logs gives it all of this at once.
 

@@ -27,6 +27,9 @@ type SourceInfo struct {
 	Lines    int64    `json:"lines"`
 	Skipped  int64    `json:"skipped"`
 	BadLine  string   `json:"badLine"`
+	Behind   bool     `json:"behind"`    // visitors' addresses come from X-Forwarded-For
+	Proxies  []string `json:"proxies"`   // whose word is taken for them
+	Ignored  int64    `json:"unproxied"` // requests where it was not
 	Oldest   int64    `json:"oldest"`
 	Newest   int64    `json:"newest"`
 	Busy     bool     `json:"busy"`
@@ -59,7 +62,7 @@ func (e *Engine) State() State {
 		}
 	}
 	for _, s := range e.sources {
-		st.Sources = append(st.Sources, SourceInfo{s.ID, s.Name, append([]string{}, s.Paths...), s.files, s.Format, s.Detected, s.Lines, s.Skipped, s.BadLine, s.oldest, s.newest, s.busy > 0, s.problem, s.Stack.uses(s.newest), askedRows(s.Stack.asked(s.newest, e.set.Stack))})
+		st.Sources = append(st.Sources, SourceInfo{s.ID, s.Name, append([]string{}, s.Paths...), s.files, s.Format, s.Detected, s.Lines, s.Skipped, s.BadLine, s.Forwarded, append([]string{}, s.Proxies...), s.Unproxied, s.oldest, s.newest, s.busy > 0, s.problem, s.Stack.uses(s.newest), askedRows(s.Stack.asked(s.newest, e.set.Stack))})
 		for _, a := range s.alerts {
 			if !a.Acked {
 				st.Unacked++
@@ -412,7 +415,7 @@ func (e *Engine) Ack(id string, on bool) {
 	for _, a := range cfg {
 		if a.ID == id || id == "all" {
 			if on {
-				e.acks[a.ID] = true
+				e.acks[a.ID] = grade(&a)
 			} else {
 				delete(e.acks, a.ID)
 			}
@@ -423,7 +426,7 @@ func (e *Engine) Ack(id string, on bool) {
 			if a.ID == id || id == "all" {
 				a.Acked = on
 				if on {
-					e.acks[a.ID] = true
+					e.acks[a.ID] = grade(a)
 				} else {
 					delete(e.acks, a.ID)
 				}

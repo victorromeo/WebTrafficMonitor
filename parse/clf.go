@@ -9,9 +9,9 @@ import (
 // LiteSpeed, Lighttpd, Tomcat and Traefik, with an optional leading virtual
 // host (Apache vhost_combined) and extra trailing fields.
 type clf struct {
-	vhost     bool
-	traefik   bool
-	forwarded bool
+	vhost   bool
+	traefik bool
+	proxies *Proxies
 }
 
 func (p clf) Name() string {
@@ -48,6 +48,30 @@ func quoted(s string) (string, string, bool) {
 	return "", s, false
 }
 
+// timeField finds the brackets around the time. They cannot be looked for
+// from the left, because the user name before them is whatever the visitor
+// typed, brackets included. A quote in it would be escaped, so the time is
+// what stands right before the first real quote.
+func timeField(s string) (int, int) {
+	for q := 1; q < len(s); q++ {
+		if s[q] != '"' {
+			continue
+		}
+		e := q - 1
+		if s[e] == ' ' && e > 0 {
+			e--
+		}
+		if s[e] != ']' {
+			continue
+		}
+		from := max(e-60, 0) // times are short
+		if b := from + strings.LastIndexByte(s[from:e], '['); b >= from && parseCLFTime(s[b+1:e]) > 0 {
+			return b, e
+		}
+	}
+	return -1, -1
+}
+
 func (p clf) Parse(line string, r *Record) bool {
 	*r = Record{LatencyUS: -1}
 	s := line
@@ -61,7 +85,7 @@ func (p clf) Parse(line string, r *Record) bool {
 	}
 	f, s = nextField(s)
 	r.IP = cleanIP(f)
-	b := strings.IndexByte(s, '[')
+	b, e := timeField(s)
 	if b < 0 {
 		return false
 	}
@@ -75,12 +99,7 @@ func (p clf) Parse(line string, r *Record) bool {
 	} else if b < 2 {
 		return false
 	}
-	s = s[b+1:]
-	e := strings.IndexByte(s, ']')
-	if e < 0 {
-		return false
-	}
-	r.Time = parseCLFTime(s[:e])
+	r.Time = parseCLFTime(s[b+1 : e])
 	s = strings.TrimPrefix(s[e+1:], " ")
 	req, s, ok := quoted(s)
 	if !ok {
@@ -124,11 +143,7 @@ func (p clf) trailer(s string, r *Record) {
 		return
 	}
 	if q, rest, ok := quoted(s); ok { // nginx "main": "$http_x_forwarded_for"
-		if p.forwarded && dash(q) != "" {
-			if ip := firstForwarded(q); ip != "" {
-				r.IP = ip
-			}
-		}
+		p.proxies.visitor(r, dash(q))
 		s = rest
 	}
 	for s != "" {

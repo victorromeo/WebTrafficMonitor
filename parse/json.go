@@ -8,7 +8,7 @@ import (
 
 // jsonLog parses one JSON object per line: Caddy, Traefik JSON, and Nginx or
 // Apache configured to write JSON under common field names.
-type jsonLog struct{ forwarded bool }
+type jsonLog struct{ proxies *Proxies }
 
 func (jsonLog) Name() string { return "json" }
 
@@ -40,11 +40,13 @@ func (p jsonLog) Parse(line string, r *Record) bool {
 	if strings.Contains(line, `"request":{`) || strings.Contains(line, `"request": {`) {
 		return p.caddy(line, r)
 	}
-	var m map[string]any
-	d := json.NewDecoder(strings.NewReader(line))
-	d.UseNumber()
-	if d.Decode(&m) != nil {
-		return false
+	m := fields(line)
+	if m == nil {
+		// Nginx writes \x22 for odd bytes unless told to use escape=json, and
+		// that is not JSON. A visitor could hide a request by sending one.
+		if m = fields(jsonEscapes(line)); m == nil {
+			return false
+		}
 	}
 	str := func(keys ...string) string {
 		for _, k := range keys {
@@ -61,11 +63,7 @@ func (p jsonLog) Parse(line string, r *Record) bool {
 	}
 	r.Time = parseAnyTime(str("time", "timestamp", "@timestamp", "time_iso8601", "time_local", "StartUTC", "msec", "ts", "date"))
 	r.IP = cleanIP(str("remote_addr", "remote_ip", "ClientHost", "client_ip", "clientip", "client", "remoteIP", "ip", "c-ip"))
-	if p.forwarded {
-		if ip := firstForwarded(str("http_x_forwarded_for", "x_forwarded_for", "xff", "request_X-Forwarded-For")); ip != "" {
-			r.IP = ip
-		}
-	}
+	p.proxies.visitor(r, str("http_x_forwarded_for", "x_forwarded_for", "xff", "request_X-Forwarded-For"))
 	r.Host = str("host", "http_host", "RequestHost", "server_name", "vhost", "virtualHost")
 	r.Method = str("request_method", "method", "RequestMethod", "verb")
 	uri := str("request_uri", "RequestPath", "uri", "url", "path")
@@ -105,6 +103,31 @@ func (p jsonLog) Parse(line string, r *Record) bool {
 	return finish(r)
 }
 
+func fields(line string) (m map[string]any) {
+	d := json.NewDecoder(strings.NewReader(line))
+	d.UseNumber()
+	if d.Decode(&m) != nil {
+		return nil
+	}
+	return m
+}
+
+// jsonEscapes turns \xHH into \u00HH.
+func jsonEscapes(s string) string {
+	b := make([]byte, 0, len(s)+16)
+	for i := 0; i < len(s); i++ {
+		b = append(b, s[i])
+		if s[i] == '\\' && i+1 < len(s) {
+			if i++; s[i] == 'x' {
+				b = append(b, "u00"...)
+			} else {
+				b = append(b, s[i])
+			}
+		}
+	}
+	return string(b)
+}
+
 func (p jsonLog) caddy(line string, r *Record) bool {
 	var c caddyLine
 	if json.Unmarshal([]byte(line), &c) != nil || c.Request == nil || c.Request.Method == "" {
@@ -130,11 +153,7 @@ func (p jsonLog) caddy(line string, r *Record) bool {
 		return ""
 	}
 	r.UA, r.Referer = hdr("User-Agent"), hdr("Referer")
-	if p.forwarded {
-		if ip := firstForwarded(hdr("X-Forwarded-For")); ip != "" {
-			r.IP = ip
-		}
-	}
+	p.proxies.visitor(r, strings.Join(q.Headers["X-Forwarded-For"], ","))
 	r.TLS = TLSNone
 	if q.TLS != nil {
 		r.TLS = tlsLevel(strconv.Itoa(q.TLS.Version))

@@ -32,6 +32,8 @@ func (ps *Posture) checkMethod(r *parse.Record) string {
 	case "GET", "HEAD":
 	case "TRACE", "TRACK", "DEBUG", "CONNECT":
 		why = r.Method + " is a method only scanners and proxy hunters send to a site"
+	case parse.Unreadable:
+		why = "the line does not fit the log format"
 	case "INVALID":
 		why = "not a valid HTTP request"
 	default:
@@ -65,7 +67,7 @@ func (ps *Posture) checkMethod(r *parse.Record) string {
 func (ps *Posture) usualMethods() []string {
 	out := []string{}
 	for k, v := range ps.Verbs {
-		if v.normal(ps.Total) && !slices.Contains([]string{"TRACE", "TRACK", "DEBUG", "CONNECT", "INVALID"}, k) && safeName.MatchString(k) {
+		if v.normal(ps.Total) && !slices.Contains([]string{"TRACE", "TRACK", "DEBUG", "CONNECT", "INVALID", parse.Unreadable}, k) && safeName.MatchString(k) {
 			out = append(out, k)
 		}
 	}

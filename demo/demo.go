@@ -252,7 +252,7 @@ var incidents = []incident{
 	}},
 	{10 * time.Hour, 6 * time.Minute, func(g *gen, t time.Time, m int) bool { // odd queries no signature knows
 		v := visitor{"203.0.113.140", agents[3]}
-		odd := []string{"/product?id=all", "/product?id=7&debug=true", "/search?q=tent&template=admin", "/product?id={{7*7}}", "/search?q=map&page=last", "/product?id[]=1&id[]=2"}
+		odd := []string{"/product?id=all", "/product?id=7&debug=true", "/search?q=tent&template=admin", "/product?id=<all>", "/search?q=map&page=last", "/product?id[]=1&id[]=2"}
 		every(g, 6, func(i int, at time.Duration) { g.put(t.Add(at), v, req{uri: odd[i], status: 200}) })
 		return true
 	}},

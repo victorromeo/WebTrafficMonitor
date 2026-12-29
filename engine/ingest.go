@@ -34,10 +34,18 @@ type job struct {
 	out    chan parsed
 }
 
+// lostLine counts lines that say too little to be stored.
+type lostLine struct {
+	at int64 // time of the request before them, or 0
+	n  int
+	ex string
+}
+
 type parsed struct {
 	recs   []parse.Record
 	agents []string
 	bad    int
+	lost   []lostLine
 	badEx  string
 	lines  int
 	name   string
@@ -69,7 +77,21 @@ func (j *job) run(o parse.Options) parsed {
 				if p.badEx == "" {
 					p.badEx = clip(l, 300)
 				}
-				continue
+				if pr == nil {
+					continue
+				}
+				near := int64(0)
+				if n := len(p.recs); n > 0 {
+					near = p.recs[n-1].Time
+				}
+				if !parse.Salvage(l, near, &r) || r.Time > limit {
+					if n := len(p.lost); n > 0 && p.lost[n-1].at == near {
+						p.lost[n-1].n++
+					} else {
+						p.lost = append(p.lost, lostLine{near, 1, clip(l, 300)})
+					}
+					continue
+				}
 			}
 			parse.Classify(&r)
 			a, ok := cache[r.UA]
@@ -97,6 +119,11 @@ func (j *job) run(o parse.Options) parsed {
 func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Reader, final bool) error {
 	e.mu.RLock()
 	opt := parse.Options{Format: s.Format, Forwarded: s.Forwarded}
+	for _, x := range s.Proxies {
+		if p, err := parse.ParseProxy(x); err == nil {
+			opt.Proxies = append(opt.Proxies, p)
+		}
+	}
 	fields := cur.Fields
 	live := len(s.Paths) > 0
 	e.mu.RUnlock()
@@ -161,6 +188,7 @@ func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Read
 			i := bytes.IndexByte(block, '\n')
 			e.mu.Lock()
 			cur.Offset += int64(i + 1)
+			s.lose(0, 1, "a line longer than 1 MB")
 			s.Lines++
 			s.Skipped++
 			e.mu.Unlock()
@@ -192,6 +220,24 @@ func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Read
 		rerr = nil
 	}
 	return errors.Join(rerr, ctx.Err())
+}
+
+// lose notes lines that could not be read, in the minute they came in.
+func (s *Source) lose(at int64, n int, example string) {
+	if at == 0 {
+		at = s.newest
+	}
+	if h := s.hours[at/hourMS]; h != nil {
+		m := h.Min[at/minuteMS%60]
+		if m == nil {
+			m = &Minute{D: &Dims{}}
+			h.Min[at/minuteMS%60] = m
+		}
+		m.unread(n, example)
+	}
+	if s.det != nil && at/minuteMS < s.det.next {
+		s.stale = true
+	}
 }
 
 func (e *Engine) apply(s *Source, cur *Cursor, j *job, p parsed, live bool) {
@@ -228,6 +274,9 @@ func (e *Engine) apply(s *Source, cur *Cursor, j *job, p parsed, live bool) {
 				e.recent = append([]Live(nil), e.recent[len(e.recent)-300:]...)
 			}
 		}
+	}
+	for _, l := range p.lost {
+		s.lose(l.at, l.n, l.ex)
 	}
 	s.Lines += int64(p.lines)
 	s.Skipped += int64(p.bad)

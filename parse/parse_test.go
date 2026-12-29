@@ -63,7 +63,7 @@ func TestFormats(t *testing.T) {
 
 func TestCompileRejects(t *testing.T) {
 	for _, f := range []string{"$remote_addr $status", "%h %t", "$remote_addr$status [$time_local]", "nonsense"} {
-		if _, err := Compile(f, false); err == nil {
+		if _, err := Compile(f, nil); err == nil {
 			t.Errorf("%q should be rejected", f)
 		}
 	}
@@ -99,13 +99,13 @@ func FuzzParse(f *testing.F) {
 	f.Add(`10.0.0.1 - - [04/Mar/2026:05:06:07 +0000] "GET /a HTTP/1.1" 200 12 "-" "Mozilla"`)
 	f.Add(`{"request":{"method":"GET"},"ts":1}`)
 	f.Add(`a haproxy[1]: 1.1.1.1:1 [04/Mar/2026:05:06:07.000] a b/c 1/1/1/1/1 200 1 - - ---- 1/1/1/1/0 0/0 "GET / HTTP/1.1"`)
-	cu, _ := Compile(`$remote_addr [$time_local] "$request" $status`, true)
+	cu, _ := Compile(`$remote_addr [$time_local] "$request" $status`, Options{Forwarded: true}.proxies())
 	w := NewW3C("#Fields: date time c-ip sc-status cs-uri-stem")
 	f.Fuzz(func(t *testing.T, s string) {
 		if strings.Contains(s, "\n") {
 			return
 		}
-		for _, p := range []Parser{clf{}, clf{vhost: true, forwarded: true}, clf{traefik: true}, jsonLog{true}, haproxy{}, cu, w} {
+		for _, p := range []Parser{clf{}, clf{vhost: true, proxies: Options{Forwarded: true}.proxies()}, clf{traefik: true}, jsonLog{Options{Forwarded: true}.proxies()}, haproxy{}, cu, w} {
 			var r Record
 			if p.Parse(s, &r) {
 				Classify(&r)

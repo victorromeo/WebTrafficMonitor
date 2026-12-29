@@ -2,31 +2,34 @@ package parse
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 )
 
 // Options select how a source is parsed.
 type Options struct {
-	Format    string // "" or "auto", a built-in name, or a format string
-	Forwarded bool   // use X-Forwarded-For as the client address
+	Format    string         // "" or "auto", a built-in name, or a format string
+	Forwarded bool           // the visitor's address is in X-Forwarded-For
+	Proxies   []netip.Prefix // whose word is taken for that; see Proxies
 }
 
 // Named returns a built-in parser.
-func Named(name string, forwarded bool) (Parser, error) {
+func Named(o Options) (Parser, error) {
+	name, proxies := o.Format, o.proxies()
 	switch strings.ToLower(name) {
 	case "combined", "common", "nginx", "apache", "tomcat", "litespeed", "lighttpd":
-		return clf{forwarded: forwarded}, nil
+		return clf{proxies: proxies}, nil
 	case "vhost_combined":
-		return clf{vhost: true, forwarded: forwarded}, nil
+		return clf{vhost: true, proxies: proxies}, nil
 	case "traefik":
 		return clf{traefik: true}, nil
 	case "json", "caddy":
-		return jsonLog{forwarded: forwarded}, nil
+		return jsonLog{proxies: proxies}, nil
 	case "haproxy":
 		return haproxy{}, nil
 	}
 	if strings.ContainsAny(name, "$%") {
-		return Compile(name, forwarded)
+		return Compile(name, proxies)
 	}
 	return nil, fmt.Errorf("unknown log format %q", name)
 }
@@ -49,11 +52,12 @@ func Detect(sample []string, o Options) (Parser, error) {
 		}
 	}
 	if name != "" && name != "auto" {
-		return Named(o.Format, o.Forwarded)
+		return Named(o)
 	}
+	proxies := o.proxies()
 	cands := []Parser{
-		clf{traefik: true}, clf{forwarded: o.Forwarded}, clf{vhost: true, forwarded: o.Forwarded},
-		jsonLog{forwarded: o.Forwarded}, haproxy{},
+		clf{traefik: true}, clf{proxies: proxies}, clf{vhost: true, proxies: proxies},
+		jsonLog{proxies: proxies}, haproxy{},
 	}
 	var best Parser
 	bestN, total := 0, 0

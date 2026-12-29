@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +43,8 @@ type Source struct {
 	Name      string
 	Format    string
 	Forwarded bool
+	Proxies   []string // whose X-Forwarded-For is believed; none: private addresses
+	Unproxied int64    // requests whose X-Forwarded-For was not
 	Paths     []string // files or patterns to follow
 	Detected  string   // name of the parser in use
 	Lines     int64
@@ -83,7 +87,7 @@ type Engine struct {
 	dir        string
 	set        Settings
 	sources    []*Source
-	acks       map[ackKey]bool
+	acks       map[ackKey]int // how serious each one was when it was dealt with; see grade
 	recent     []Live
 	notify     func(*Alert)
 	subs       map[chan struct{}]bool
@@ -136,7 +140,7 @@ func Open(dir string, onAlert func(*Alert), warn func(string)) (*Engine, error) 
 	if err != nil {
 		return nil, err
 	}
-	e := &Engine{dir: dir, set: DefaultSettings(), acks: map[string]bool{}, notify: onAlert, subs: map[chan struct{}]bool{}, suspects: map[string][]mark{}, lock: lock, Warn: warn}
+	e := &Engine{dir: dir, set: DefaultSettings(), acks: map[string]int{}, notify: onAlert, subs: map[chan struct{}]bool{}, suspects: map[string][]mark{}, lock: lock, Warn: warn}
 	e.ctx, e.stop = context.WithCancel(context.Background())
 	if b, err := os.ReadFile(filepath.Join(dir, "settings.json")); err == nil {
 		s := DefaultSettings()
@@ -164,7 +168,12 @@ func Open(dir string, onAlert func(*Alert), warn func(string)) (*Engine, error) 
 		e.sources = c.Sources
 		e.chainHead, e.recorded = c.Chain, c.Lists
 		for _, a := range c.Acks {
-			e.acks[a] = true
+			id, g, ok := strings.Cut(a, "|")
+			n, err := strconv.Atoi(g)
+			if !ok || err != nil {
+				n = math.MaxInt // from before 1.4
+			}
+			e.acks[id] = n
 		}
 	}
 	for _, s := range e.sources {
@@ -197,7 +206,7 @@ func (e *Engine) rollPath(s *Source, h int64) string {
 	return filepath.Join(e.srcDir(s), fmt.Sprintf("%d.roll", h))
 }
 
-const rollVersion = 3
+const rollVersion = 4
 
 type rollup struct {
 	Version int
@@ -419,6 +428,12 @@ func (e *Engine) seal(s *Source, h *Hour) {
 // add stores one record. The caller holds the lock.
 func (e *Engine) add(s *Source, r *parse.Record, agent string) {
 	white := e.white.has(r.IP)
+	if r.Unproxied {
+		s.Unproxied++
+	}
+	if len(e.set.LoginPages) > 0 && r.Method != "GET" && r.Method != "HEAD" && slices.ContainsFunc(e.set.LoginPages, func(x string) bool { return pageMatches(x, r.Path) }) {
+		r.Threat |= parse.Login
+	}
 	if r.Threat&parse.Probe != 0 && s.Stack.habitual(r) {
 		r.Threat &^= parse.Probe
 	}
@@ -444,6 +459,9 @@ func (e *Engine) add(s *Source, r *parse.Record, agent string) {
 	}
 	h := e.hourFor(s, r.Time/hourMS)
 	e.set.spare(r)
+	if s.Stack.landed(r) {
+		r.Threat |= parse.Landed
+	}
 	e.suspect(r.IP, r.Time/hourMS, r.Threat)
 	h.add(r, agent, e.sealer)
 	h.pend = encode(h.pend, r)
@@ -471,8 +489,8 @@ func (e *Engine) Checkpoint() error {
 	defer e.ckMu.Unlock()
 	e.mu.Lock()
 	c := checkpoint{Version: 1, Acks: []string{}, Chain: e.chainHead, Lists: e.recorded}
-	for a := range e.acks {
-		c.Acks = append(c.Acks, a)
+	for a, g := range e.acks {
+		c.Acks = append(c.Acks, fmt.Sprintf("%s|%d", a, g))
 	}
 	slices.Sort(c.Acks)
 	now := time.Now()
@@ -490,7 +508,7 @@ func (e *Engine) Checkpoint() error {
 			}
 			segs[h.Start] = h.segLen
 		}
-		cp := Source{ID: s.ID, Name: s.Name, Format: s.Format, Forwarded: s.Forwarded, Paths: s.Paths, Detected: s.Detected, Lines: s.Lines, Skipped: s.Skipped, BadLine: s.BadLine, Segments: segs}
+		cp := Source{ID: s.ID, Name: s.Name, Format: s.Format, Forwarded: s.Forwarded, Proxies: s.Proxies, Unproxied: s.Unproxied, Paths: s.Paths, Detected: s.Detected, Lines: s.Lines, Skipped: s.Skipped, BadLine: s.BadLine, Segments: segs}
 		for _, k := range s.Cursors {
 			x := *k
 			cp.Cursors = append(cp.Cursors, &x)
@@ -660,7 +678,7 @@ func (e *Engine) AddSource(name string, paths []string, o parse.Options) (*Sourc
 		name = "My site"
 	}
 	if o.Format != "" && o.Format != "auto" && o.Format != "iis" {
-		if _, err := parse.Named(o.Format, o.Forwarded); err != nil {
+		if _, err := parse.Named(o); err != nil {
 			return nil, err
 		}
 	}
@@ -694,6 +712,15 @@ func (e *Engine) AddSource(name string, paths []string, o parse.Options) (*Sourc
 	}
 	if o.Forwarded {
 		s.Forwarded = true
+		var l []string
+		for _, p := range o.Proxies {
+			l = append(l, p.String())
+		}
+		// Naming none keeps the ones named earlier, such as in the dashboard
+		// before a restart with -behind-proxy.
+		if len(l) > 0 && !slices.Equal(l, s.Proxies) {
+			s.Proxies, s.Unproxied = l, 0
+		}
 	}
 	changed := false
 	for _, p := range paths {

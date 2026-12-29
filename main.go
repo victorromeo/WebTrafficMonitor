@@ -30,7 +30,7 @@ import (
 	"webtrafficmonitor/web"
 )
 
-var version = "1.3.0"
+var version = "1.4.0"
 
 const usage = `Web Traffic Monitor: an offline monitor for web server logs.
 
@@ -231,13 +231,18 @@ func serve(args []string, isDemo bool) error {
 	fl.Var(&apps, "watch-app", "application folder to check for unsigned and altered .dll and .exe files; can be repeated")
 	name := fl.String("name", "My site", "name of the site that -follow belongs to")
 	format := fl.String("format", "", "log format: recognised automatically if empty; otherwise a name or an Nginx log_format or Apache LogFormat string")
-	fwd := fl.Bool("behind-proxy", false, "take the client address from X-Forwarded-For, if it is in the log")
+	fwd := fl.Bool("behind-proxy", false, "take the visitor's address from X-Forwarded-For when a proxy on a private address, or one named with -proxies, wrote it")
+	prox := fl.String("proxies", "", "addresses and ranges of your proxies, separated by commas; implies -behind-proxy")
 	hook := fl.String("on-alert", "", "program to run for each new alert; it gets the alert as JSON on standard input")
 	pwf := fl.String("password-file", "", "file with a password for the dashboard; needed to listen on other addresses than this machine")
 	cert := fl.String("tls-cert", "", "certificate file, to serve the dashboard over HTTPS")
 	key := fl.String("tls-key", "", "key file for -tls-cert")
 	open := fl.Bool("open", len(args) == 0 || isDemo, "open the dashboard in a browser")
 	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	proxies, err := parse.ParseProxies(*prox)
+	if err != nil {
 		return err
 	}
 	if fl.NArg() > 0 {
@@ -324,7 +329,7 @@ func serve(args []string, isDemo bool) error {
 	delivered := make(chan struct{})
 	go func() { deliver(alerts, filepath.Join(*data, "alerts.jsonl"), *hook); close(delivered) }()
 	if len(follow) > 0 {
-		if _, err := e.AddSource(*name, follow, parse.Options{Format: *format, Forwarded: *fwd}); err != nil {
+		if _, err := e.AddSource(*name, follow, parse.Options{Format: *format, Forwarded: *fwd || len(proxies) > 0, Proxies: proxies}); err != nil {
 			e.Close()
 			return err
 		}
@@ -454,7 +459,8 @@ func analyze(args []string) error {
 	fl := flag.NewFlagSet("wtm analyze", flag.ContinueOnError)
 	asJSON := fl.Bool("json", false, "print the full report as JSON")
 	format := fl.String("format", "", "log format, if it is not recognised")
-	fwd := fl.Bool("behind-proxy", false, "take the client address from X-Forwarded-For")
+	fwd := fl.Bool("behind-proxy", false, "take the visitor's address from X-Forwarded-For when a proxy on a private address, or one named with -proxies, wrote it")
+	prox := fl.String("proxies", "", "addresses and ranges of your proxies, separated by commas; implies -behind-proxy")
 	sens := fl.String("sensitivity", "medium", "low, medium or high")
 	data := fl.String("data", dataDir(), "folder that may hold a newer country database, the whitelist and blacklists")
 	fail := fl.String("fail-on", "", "exit with status 2 if there are alerts at least this severe: info (risk), warning (issue) or critical")
@@ -463,6 +469,10 @@ func analyze(args []string) error {
 	}
 	if *fail != "" && engine.SeverityNames[*fail] == "" {
 		return errors.New("-fail-on must be info, warning or critical")
+	}
+	proxies, err := parse.ParseProxies(*prox)
+	if err != nil {
+		return err
 	}
 	files, err := expand(fl.Args())
 	if err != nil {
@@ -496,7 +506,7 @@ func analyze(args []string) error {
 	if err := e.SetSettings(set); err != nil {
 		return err
 	}
-	src, err := e.AddSource("Report", nil, parse.Options{Format: *format, Forwarded: *fwd})
+	src, err := e.AddSource("Report", nil, parse.Options{Format: *format, Forwarded: *fwd || len(proxies) > 0, Proxies: proxies})
 	if err != nil {
 		return err
 	}

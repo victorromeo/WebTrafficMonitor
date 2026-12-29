@@ -14,12 +14,14 @@ type piece struct {
 	lit string // literal text that must come before the field
 	set setter // nil at the end of the format or for ignored fields
 	cap bool
+	ok  func(string) bool // what the value must look like, if that is known
 }
 
 type custom struct {
-	name   string
-	pieces []piece
-	tail   string
+	name    string
+	pieces  []piece
+	tail    string
+	proxies *Proxies
 }
 
 func (c *custom) Name() string { return c.name }
@@ -43,7 +45,7 @@ func (c *custom) Parse(line string, r *Record) bool {
 		if next == "" {
 			v, s = s, ""
 		} else {
-			e := indexUnescaped(s, next)
+			e := c.end(s, i, next)
 			if e < 0 {
 				return false
 			}
@@ -53,8 +55,44 @@ func (c *custom) Parse(line string, r *Record) bool {
 			p.set(r, v)
 		}
 	}
+	c.proxies.visitor(r, r.forwarded)
+	r.forwarded = ""
 	return finish(r)
 }
+
+// end finds where field i stops. Its text can come from the visitor and
+// contain the separator, so if the next field has a known form, the place
+// has to be followed by it.
+func (c *custom) end(s string, i int, next string) int {
+	first := indexUnescaped(s, next)
+	if first < 0 || i+1 >= len(c.pieces) || c.pieces[i+1].ok == nil {
+		return first
+	}
+	after := c.tail
+	if i+2 < len(c.pieces) {
+		after = c.pieces[i+2].lit
+	}
+	for e, n := first, 0; n < 10_000; n++ {
+		v := s[e+len(next):]
+		v = v[:min(len(v), 80)] // times and codes are short
+		if after == "" {
+			if c.pieces[i+1].ok(v) {
+				return e
+			}
+		} else if j := strings.Index(v, after); j >= 0 && c.pieces[i+1].ok(v[:j]) {
+			return e
+		}
+		j := indexUnescaped(s[e+1:], next)
+		if j < 0 {
+			break
+		}
+		e += 1 + j
+	}
+	return first
+}
+
+func isTime(v string) bool   { return parseAnyTime(v) > 0 }
+func isStatus(v string) bool { _, ok := atoi(v); return ok && len(v) <= 3 }
 
 func indexUnescaped(s, sub string) int {
 	from := 0
@@ -98,15 +136,7 @@ func setURI(r *Record, v string) {
 		r.Query = q
 	}
 }
-func setXFF(on bool) setter {
-	return func(r *Record, v string) {
-		if on {
-			if ip := firstForwarded(dash(v)); ip != "" {
-				r.IP = ip
-			}
-		}
-	}
-}
+func setXFF(r *Record, v string) { r.forwarded = dash(v) }
 func setTLS(r *Record, v string) { r.TLS = tlsLevel(v) }
 func setIP(r *Record, v string) {
 	if r.IP == "" {
@@ -116,13 +146,13 @@ func setIP(r *Record, v string) {
 
 // Compile builds a parser from an Nginx log_format string ($variables) or an
 // Apache LogFormat string (%directives).
-func Compile(format string, forwarded bool) (Parser, error) {
+func Compile(format string, proxies *Proxies) (Parser, error) {
 	format = strings.TrimSpace(format)
 	if strings.Contains(format, "$") {
-		return compileNginx(format, forwarded)
+		return compileNginx(format, proxies)
 	}
 	if strings.Contains(format, "%") {
-		return compileApache(strings.ReplaceAll(format, `\"`, `"`), forwarded)
+		return compileApache(strings.ReplaceAll(format, `\"`, `"`), proxies)
 	}
 	return nil, fmt.Errorf("format %q has neither Nginx $variables nor Apache %%directives", format)
 }
@@ -147,8 +177,8 @@ func (c *custom) check() (Parser, error) {
 	return c, nil
 }
 
-func compileNginx(f string, forwarded bool) (Parser, error) {
-	c := &custom{name: "custom (nginx)"}
+func compileNginx(f string, proxies *Proxies) (Parser, error) {
+	c := &custom{name: "custom (nginx)", proxies: proxies}
 	hasTime, lit := false, ""
 	for i := 0; i < len(f); {
 		if f[i] != '$' {
@@ -171,15 +201,16 @@ func compileNginx(f string, forwarded bool) (Parser, error) {
 		}
 		i = k
 		var set setter
+		var ok func(string) bool
 		switch name {
 		case "remote_addr", "realip_remote_addr":
 			set = setIP
 		case "http_x_forwarded_for", "proxy_add_x_forwarded_for":
-			set = setXFF(forwarded)
+			set = setXFF
 		case "remote_user":
 			set = func(r *Record, v string) { r.User = dash(v) }
 		case "time_local", "time_iso8601", "msec":
-			hasTime = true
+			hasTime, ok = true, isTime
 			set = func(r *Record, v string) { r.Time = parseAnyTime(v) }
 		case "request":
 			set = splitRequest
@@ -190,7 +221,7 @@ func compileNginx(f string, forwarded bool) (Parser, error) {
 		case "args", "query_string":
 			set = func(r *Record, v string) { r.Query = dash(v) }
 		case "status":
-			set = setStatus
+			set, ok = setStatus, isStatus
 		case "body_bytes_sent", "bytes_sent":
 			set = setBytes
 		case "http_referer":
@@ -210,7 +241,7 @@ func compileNginx(f string, forwarded bool) (Parser, error) {
 				}
 			}
 		}
-		c.pieces = append(c.pieces, piece{lit, set, true})
+		c.pieces = append(c.pieces, piece{lit, set, true, ok})
 		lit = ""
 	}
 	c.tail = lit
@@ -220,10 +251,11 @@ func compileNginx(f string, forwarded bool) (Parser, error) {
 	return c.check()
 }
 
-func compileApache(f string, forwarded bool) (Parser, error) {
-	c := &custom{name: "custom (apache)"}
+func compileApache(f string, proxies *Proxies) (Parser, error) {
+	c := &custom{name: "custom (apache)", proxies: proxies}
 	hasTime, lit := false, ""
-	add := func(s setter) { c.pieces = append(c.pieces, piece{lit, s, true}); lit = "" }
+	add := func(s setter) { c.pieces = append(c.pieces, piece{lit, s, true, nil}); lit = "" }
+	form := func(ok func(string) bool) { c.pieces[len(c.pieces)-1].ok = ok }
 	for i := 0; i < len(f); i++ {
 		if f[i] != '%' {
 			lit += f[i : i+1]
@@ -258,9 +290,11 @@ func compileApache(f string, forwarded bool) (Parser, error) {
 			case "":
 				lit += "["
 				add(func(r *Record, v string) { r.Time = parseCLFTime(v) })
+				form(isTime)
 				lit = "]"
 			case "sec", "msec", "usec":
 				add(func(r *Record, v string) { r.Time = parseAnyTime(v) })
+				form(isTime)
 			default:
 				layout, err := strftime(arg)
 				if err != nil {
@@ -271,6 +305,7 @@ func compileApache(f string, forwarded bool) (Parser, error) {
 						r.Time = t.UnixMilli()
 					}
 				})
+				form(func(v string) bool { _, err := time.ParseInLocation(layout, v, time.Local); return err == nil })
 			}
 		case 'r':
 			add(splitRequest)
@@ -286,6 +321,7 @@ func compileApache(f string, forwarded bool) (Parser, error) {
 			add(func(r *Record, v string) { r.Query = strings.TrimPrefix(v, "?") })
 		case 's':
 			add(setStatus)
+			form(isStatus)
 		case 'b', 'B', 'O':
 			add(setBytes)
 		case 'v', 'V':
@@ -314,7 +350,7 @@ func compileApache(f string, forwarded bool) (Parser, error) {
 			case "user-agent":
 				add(func(r *Record, v string) { r.UA = dash(v) })
 			case "x-forwarded-for":
-				add(setXFF(forwarded))
+				add(setXFF)
 			case "host":
 				add(func(r *Record, v string) { r.Host = dash(v) })
 			default:

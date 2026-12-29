@@ -36,6 +36,8 @@ type RuleInfo struct {
 const (
 	in5   = "from one address in 5 minutes"
 	quiet = "a minute, at least"
+
+	slowNote = "Also reported when they add up over 24 hours."
 )
 
 // Catalog lists every detection rule.
@@ -50,15 +52,17 @@ var Catalog = []RuleInfo{
 	{ID: "nonget_pct", Group: "Traffic", Name: "Shift in request methods", About: "Many more forms, API writes or HEAD requests than normal.", Usual: "Risk", Measure: true, Min: 20, Unit: "% not GET, at least"},
 
 	{ID: "blacklist", Group: "Attacks", Name: "Blacklisted address", About: "An address on your blacklist visits a site.", Usual: "Critical if it was served, otherwise issue"},
-	{ID: "sqli", Group: "Attacks", Name: "SQL injection", About: "Database commands in a request.", Usual: "Issue, critical if many were answered", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "xss", Group: "Attacks", Name: "Cross-site scripting", About: "Scripts or HTML in a request.", Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "traversal", Group: "Attacks", Name: "Path traversal", About: "Attempts to reach files outside the site.", Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "rce", Group: "Attacks", Name: "Command or code injection", About: "Commands or code for the server to run.", Usual: "Issue, critical if many were answered", Limit: "attackHits", Unit: in5, Pages: true},
+	{ID: "sqli", Group: "Attacks", Name: "SQL injection", About: "SQL or NoSQL commands in a request. " + slowNote, Usual: "Issue, critical if many were answered", Limit: "attackHits", Unit: in5, Pages: true},
+	{ID: "xss", Group: "Attacks", Name: "Cross-site scripting", About: "Scripts or HTML in a request. " + slowNote, Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
+	{ID: "traversal", Group: "Attacks", Name: "Path traversal", About: "Attempts to reach files outside the site, or to make the server fetch internal addresses. " + slowNote, Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
+	{ID: "rce", Group: "Attacks", Name: "Command or code injection", About: "Commands, code or a known attack on a product. One that the server answered with success is enough for an alert.", Usual: "Issue, critical if many were answered", Limit: "attackHits", Unit: in5, Pages: true},
 	{ID: "probe", Group: "Attacks", Name: "Sensitive file probe", About: "Requests for secrets, backups and admin tools. Four times the limit, and at least 12.", Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
 	{ID: "tool", Group: "Attacks", Name: "Attack tool", About: "A client that names itself as a scanner. Four times the limit, and at least 12.", Usual: "Issue", Limit: "attackHits", Unit: in5},
 	{ID: "exposure", Group: "Attacks", Name: "Sensitive file was served", About: "The server answered a request for a secret or backup with success.", Usual: "Critical"},
 	{ID: "guessing", Group: "Attacks", Name: "Password guessing", About: "Many login attempts by one address.", Usual: "Issue, critical from 10 times the limit", Limit: "loginAttempts", Unit: in5},
 	{ID: "logins", Group: "Attacks", Name: "Surge of login attempts", About: "Many login attempts from many addresses.", Usual: "Issue, critical from 200 a minute", Measure: true, Min: 30, Unit: "attempts " + quiet},
+	{ID: "attacks", Group: "Attacks", Name: "Surge of attack requests", About: "More attack requests than normal across the site, however few each address sends.", Usual: "Issue, critical from 100 a minute", Measure: true, Min: 10, Unit: "requests " + quiet},
+	{ID: "unreadable", Group: "Attacks", Name: "Unreadable log lines", About: "Lines that do not fit the log format. A visitor may have broken them on purpose, to hide.", Usual: "Risk, issue from 10 a minute"},
 	{ID: "flood", Group: "Attacks", Name: "Request flood", About: "One address sends too many requests.", Usual: "Issue, critical from 10 times the limit", Limit: "floodPerMin", Unit: "from one address in 1 minute"},
 	{ID: "scanning", Group: "Attacks", Name: "Scanning for pages", About: "One address mostly asks for pages that do not exist.", Usual: "Issue", Limit: "notFound", Unit: in5},
 	{ID: "distributed", Group: "Attacks", Name: "Attack from many clients at once", About: "More than 10 addresses misbehave at the same time.", Usual: "Critical"},
@@ -132,15 +136,32 @@ func (s *Settings) tune(a *Alert) bool {
 
 // excepted says whether a page was taken out of a rule.
 func (t *Tuning) excepted(p string) bool {
-	for _, x := range t.Except {
-		if x == p || strings.HasSuffix(x, "/*") && strings.HasPrefix(p, x[:len(x)-1]) {
-			return true
-		}
-		if ok, _ := path.Match(x, p); ok {
-			return true
-		}
+	return slices.ContainsFunc(t.Except, func(x string) bool { return pageMatches(x, p) })
+}
+
+// pageMatches compares a page with what the user wrote, such as /api/*.
+func pageMatches(x, p string) bool {
+	if x == p || strings.HasSuffix(x, "/*") && strings.HasPrefix(p, x[:len(x)-1]) {
+		return true
 	}
-	return false
+	ok, _ := path.Match(x, p)
+	return ok
+}
+
+func cleanPages(what string, l []string) (out []string, err error) {
+	for _, p := range l {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		if p[0] != '/' {
+			return nil, fmt.Errorf("%s: %q must start with /", what, p)
+		}
+		if _, err := path.Match(p, "/"); err != nil {
+			return nil, fmt.Errorf("%s: %q is not a page or pattern", what, p)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // spare removes findings on pages the user excepted from their rules.
@@ -195,18 +216,12 @@ func (s *Settings) checkTuning() error {
 		if t.Min < 0 || t.Min != t.Min || t.Min > 1e12 {
 			return fmt.Errorf("%s: the minimum must be a positive number", r.Name)
 		}
-		var ex []string
-		for _, p := range t.Except {
-			if p = strings.TrimSpace(p); p == "" || !r.Pages {
-				continue
-			}
-			if p[0] != '/' {
-				return fmt.Errorf("%s: %q must start with /", r.Name, p)
-			}
-			if _, err := path.Match(p, "/"); err != nil {
-				return fmt.Errorf("%s: %q is not a page or pattern", r.Name, p)
-			}
-			ex = append(ex, p)
+		if !r.Pages {
+			t.Except = nil
+		}
+		ex, err := cleanPages(r.Name, t.Except)
+		if err != nil {
+			return err
 		}
 		t.Except = ex
 		if t.Off || t.Severity != "" || t.Sensitivity != "" || t.Min > 0 || len(ex) > 0 {
