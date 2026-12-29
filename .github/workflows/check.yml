@@ -22,8 +22,8 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           git config --global core.autocrlf false
-          git init -q .
-          git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$REF"
+          git clone -q --depth=1 --no-checkout "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch -q --depth=1 origin "$REF"
           git checkout -q FETCH_HEAD
           git log -1 --format='%H %s'
           go version
