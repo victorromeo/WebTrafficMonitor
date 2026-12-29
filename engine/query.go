@@ -556,6 +556,8 @@ func toRequest(src, country string, r *parse.Record) Request {
 	for _, t := range parse.ThreatNames {
 		if r.Threat&t.T != 0 {
 			q.Threat = append(q.Threat, t.Name)
+		} else if r.Threat&(t.T<<parse.Spared) != 0 {
+			q.Threat = append(q.Threat, t.Name+" (ignored)")
 		}
 	}
 	return q
@@ -578,7 +580,7 @@ func (f *Filter) match(r *parse.Record) bool {
 	switch f.Threat {
 	case "":
 	case "any":
-		if r.Threat&(parse.Attack|parse.Odd|parse.Shift|parse.Verb|parse.Pair|parse.Alien) == 0 {
+		if r.Threat&(flaggable|flaggable<<parse.Spared) == 0 {
 			return false
 		}
 	case "login":
@@ -588,7 +590,7 @@ func (f *Filter) match(r *parse.Record) bool {
 	default:
 		ok := false
 		for _, t := range parse.ThreatNames {
-			ok = ok || (t.Key == f.Threat || t.Name == f.Threat) && r.Threat&t.T != 0
+			ok = ok || (t.Key == f.Threat || t.Name == f.Threat) && r.Threat&(t.T|t.T<<parse.Spared) != 0
 		}
 		if !ok {
 			return false
@@ -605,10 +607,10 @@ func (f *Filter) match(r *parse.Record) bool {
 }
 
 // Levels names the request levels, in order.
-var Levels = []string{"ok", "potential", "suspicious", "blacklisted", "whitelisted"}
+var Levels = []string{"ok", "potential", "suspicious", "blacklisted", "whitelisted", "ignored"}
 
 func (f *Filter) wants(l int) bool {
-	return f.Level == "" || f.Level == Levels[l] || f.Level == "risky" && l > LevelOK && l < LevelWhitelisted
+	return f.Level == "" || f.Level == Levels[l] || f.Level == "risky" && l > LevelOK && l < LevelWhitelisted || f.Level == "risky" && l == LevelIgnored
 }
 
 func containsFold(s, lower string) bool { return strings.Contains(strings.ToLower(s), lower) }
@@ -631,7 +633,7 @@ func (e *Engine) Search(f Filter) (Found, error) {
 	}
 	f.Text = strings.ToLower(f.Text)
 	if f.Level != "" && f.Level != "risky" && !slices.Contains(Levels, f.Level) {
-		return Found{}, fmt.Errorf("%q is not a level: use ok, potential, suspicious, blacklisted, whitelisted or risky", f.Level)
+		return Found{}, fmt.Errorf("%q is not a level: use ok, potential, suspicious, blacklisted, whitelisted, ignored or risky", f.Level)
 	}
 	if strings.Contains(f.IP, "/") {
 		p, err := parsePrefix(f.IP)

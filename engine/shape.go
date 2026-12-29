@@ -19,6 +19,7 @@ type Shapes struct {
 	Pages map[string]*PageShape
 	Names map[string]int // on how many pages a parameter is known
 	Seen  int64
+	told  func(at int64, page, detail, severity string)
 }
 
 // PageShape is what one page's queries normally look like.
@@ -35,8 +36,10 @@ type ParamShape struct {
 	Known   bool
 	Class   valueClass // the widest class that is normal here
 	MaxLen  int
-	Wider   []uint32 // clients that sent wider values than normal
-	Odd     int      // values refused as not fitting
+	Wider   Drift // who sends wider values than normal
+	New     bool  // seen only since the page's shape was known
+	Early   Drift // and who uses it
+	Odd     int   // values refused as not fitting
 }
 
 type valueClass uint8
@@ -57,7 +60,7 @@ const (
 	readyQueries  = 200 // before a page's shape is trusted
 	readyClients  = 8
 	readyValues   = 50 // before a parameter's values are trusted
-	adoptClients  = 5  // this many different clients make something normal
+	adoptNets     = 5  // this many different networks can make something normal
 	clientsTraced = 10
 )
 
@@ -177,17 +180,20 @@ func (sh *Shapes) check(r *parse.Record) string {
 			say("parameter %s is repeated %d times", quoteName(k), count[k])
 		}
 		c := classOf(v)
-		if strings.HasPrefix(v, "[hidden]") {
-			c = clEmpty
+		size := len(v)
+		if n, ok := parse.Hidden(v); ok {
+			if c, size = clEmpty, 0; n > 0 { // a long random value: only its text is unknown
+				c, size = clWord, n
+			}
 		}
 		odd := false
 		if ps != nil && ps.Known && ps.N >= readyValues {
 			if c > ps.Class && ps.Class > clEmpty {
 				odd = true
 				say("parameter %s is normally %s", quoteName(k), classNames[ps.Class])
-			} else if len(v) > 100 && len(v) > 4*ps.MaxLen {
+			} else if size > 100 && size > 4*ps.MaxLen {
 				odd = true
-				say("parameter %s has %d characters, normally up to %d", quoteName(k), len(v), ps.MaxLen)
+				say("parameter %s has %d characters, normally up to %d", quoteName(k), size, ps.MaxLen)
 			}
 		}
 		if odd && ps.Odd < 1<<30 {
@@ -200,20 +206,27 @@ func (sh *Shapes) check(r *parse.Record) string {
 			if len(pg.Params) >= maxParams || len(k) > 60 {
 				continue
 			}
-			ps = &ParamShape{}
+			ps = &ParamShape{New: ready}
 			pg.Params[strings.Clone(k)] = ps
 		}
 		if odd {
-			// One client cannot change what is normal, several can.
-			if ps.Wider = note(ps.Wider, client, adoptClients); len(ps.Wider) >= adoptClients {
-				ps.Class, ps.MaxLen, ps.Wider = max(ps.Class, c), max(ps.MaxLen, len(v)), nil
+			// One network cannot change what is normal, several can in time.
+			if ps.Wider.add(r.IP, r.Time, adoptNets, habitTime) {
+				sh.tell(r.Time, key, fmt.Sprintf("Parameter %s on %s was normally %s of up to %d characters. Other values from %d networks, over more than a day, now count as normal too.", quoteName(k), key, classNames[ps.Class], ps.MaxLen, adoptNets))
+				ps.Class, ps.MaxLen, ps.Wider = max(ps.Class, c), max(ps.MaxLen, size), Drift{}
 			}
 			continue
 		}
 		ps.N++
 		ps.Clients = note(ps.Clients, client, clientsTraced)
-		ps.Class, ps.MaxLen = max(ps.Class, c), max(ps.MaxLen, len(v))
-		if !ps.Known && ps.N >= 3 && len(ps.Clients) >= 2 {
+		ps.Class, ps.MaxLen = max(ps.Class, c), max(ps.MaxLen, size)
+		if !ps.Known && ps.New {
+			if ps.Early.add(r.IP, r.Time, adoptNets, habitTime) {
+				ps.Known, ps.Early = true, Drift{}
+				sh.Names[k]++
+				sh.tell(r.Time, key, fmt.Sprintf("Parameter %s was not used on %s before. Visitors from %d networks sent it over more than a day, so it now counts as normal.", quoteName(k), key, adoptNets))
+			}
+		} else if !ps.Known && ps.N >= 3 && len(ps.Clients) >= 2 {
 			ps.Known = true
 			sh.Names[k]++
 		}
@@ -223,6 +236,12 @@ func (sh *Shapes) check(r *parse.Record) string {
 		pg.Clients = note(pg.Clients, client, clientsTraced)
 	}
 	return why
+}
+
+func (sh *Shapes) tell(at int64, page, detail string) {
+	if sh.told != nil {
+		sh.told(at, page, detail, "info")
+	}
 }
 
 // trim forgets the least used pages.

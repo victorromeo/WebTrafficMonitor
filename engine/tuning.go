@@ -31,6 +31,8 @@ type RuleInfo struct {
 	Measure bool    `json:"measure"` // judged against what is normal
 	Min     float64 `json:"min"`     // the built-in minimum
 	Pages   bool    `json:"pages"`   // looks at single requests, so pages can be excepted
+	Client  bool    `json:"client"`  // about one address, so it can be silenced for it
+	Locked  bool    `json:"locked"`  // guards the monitor itself, so it cannot be changed
 }
 
 const (
@@ -52,39 +54,44 @@ var Catalog = []RuleInfo{
 	{ID: "nonget_pct", Group: "Traffic", Name: "Shift in request methods", About: "Many more forms, API writes or HEAD requests than normal.", Usual: "Risk", Measure: true, Min: 20, Unit: "% not GET, at least"},
 
 	{ID: "blacklist", Group: "Attacks", Name: "Blacklisted address", About: "An address on your blacklist visits a site.", Usual: "Critical if it was served, otherwise issue"},
-	{ID: "sqli", Group: "Attacks", Name: "SQL injection", About: "SQL or NoSQL commands in a request. " + slowNote, Usual: "Issue, critical if many were answered", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "xss", Group: "Attacks", Name: "Cross-site scripting", About: "Scripts or HTML in a request. " + slowNote, Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "traversal", Group: "Attacks", Name: "Path traversal", About: "Attempts to reach files outside the site, or to make the server fetch internal addresses. " + slowNote, Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "rce", Group: "Attacks", Name: "Command or code injection", About: "Commands, code or a known attack on a product. One that the server answered with success is enough for an alert.", Usual: "Issue, critical if many were answered", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "probe", Group: "Attacks", Name: "Sensitive file probe", About: "Requests for secrets, backups and admin tools. Four times the limit, and at least 12.", Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true},
-	{ID: "tool", Group: "Attacks", Name: "Attack tool", About: "A client that names itself as a scanner. Four times the limit, and at least 12.", Usual: "Issue", Limit: "attackHits", Unit: in5},
+	{ID: "sqli", Group: "Attacks", Name: "SQL injection", About: "SQL or NoSQL commands in a request. " + slowNote, Usual: "Issue, critical if answered with success", Limit: "attackHits", Unit: in5, Pages: true, Client: true},
+	{ID: "xss", Group: "Attacks", Name: "Cross-site scripting", About: "Scripts or HTML in a request. " + slowNote, Usual: "Issue, critical if 20 or more were sent and answered", Limit: "attackHits", Unit: in5, Pages: true, Client: true},
+	{ID: "traversal", Group: "Attacks", Name: "Path traversal", About: "Attempts to reach files outside the site, or to make the server fetch internal addresses. " + slowNote, Usual: "Issue, critical if answered with success", Limit: "attackHits", Unit: in5, Pages: true, Client: true},
+	{ID: "rce", Group: "Attacks", Name: "Command or code injection", About: "Commands, code or a known attack on a product. One that the server answered with success is enough for an alert.", Usual: "Issue, critical if one succeeded", Limit: "attackHits", Unit: in5, Pages: true, Client: true},
+	{ID: "probe", Group: "Attacks", Name: "Sensitive file probe", About: "Requests for secrets, backups and admin tools. Four times the limit, and at least 12.", Usual: "Issue", Limit: "attackHits", Unit: in5, Pages: true, Client: true},
+	{ID: "tool", Group: "Attacks", Name: "Attack tool", About: "A client that names itself as a scanner. Four times the limit, and at least 12.", Usual: "Issue", Limit: "attackHits", Unit: in5, Client: true},
 	{ID: "exposure", Group: "Attacks", Name: "Sensitive file was served", About: "The server answered a request for a secret or backup with success.", Usual: "Critical"},
-	{ID: "guessing", Group: "Attacks", Name: "Password guessing", About: "Many login attempts by one address.", Usual: "Issue, critical from 10 times the limit", Limit: "loginAttempts", Unit: in5},
+	{ID: "guessing", Group: "Attacks", Name: "Password guessing", About: "Many login attempts by one address.", Usual: "Issue, critical from 10 times the limit", Limit: "loginAttempts", Unit: in5, Client: true},
 	{ID: "logins", Group: "Attacks", Name: "Surge of login attempts", About: "Many login attempts from many addresses.", Usual: "Issue, critical from 200 a minute", Measure: true, Min: 30, Unit: "attempts " + quiet},
 	{ID: "attacks", Group: "Attacks", Name: "Surge of attack requests", About: "More attack requests than normal across the site, however few each address sends.", Usual: "Issue, critical from 100 a minute", Measure: true, Min: 10, Unit: "requests " + quiet},
 	{ID: "unreadable", Group: "Attacks", Name: "Unreadable log lines", About: "Lines that do not fit the log format. A visitor may have broken them on purpose, to hide.", Usual: "Risk, issue from 10 a minute"},
-	{ID: "flood", Group: "Attacks", Name: "Request flood", About: "One address sends too many requests.", Usual: "Issue, critical from 10 times the limit", Limit: "floodPerMin", Unit: "from one address in 1 minute"},
-	{ID: "scanning", Group: "Attacks", Name: "Scanning for pages", About: "One address mostly asks for pages that do not exist.", Usual: "Issue", Limit: "notFound", Unit: in5},
+	{ID: "flood", Group: "Attacks", Name: "Request flood", About: "One address sends too many requests. Steady heavy use counts as normal after a few hours, but never above 10 times the limit.", Usual: "Issue, critical from 10 times the limit", Limit: "floodPerMin", Unit: "from one address in 1 minute", Client: true},
+	{ID: "scanning", Group: "Attacks", Name: "Scanning for pages", About: "One address mostly asks for pages that do not exist.", Usual: "Issue", Limit: "notFound", Unit: in5, Client: true},
 	{ID: "distributed", Group: "Attacks", Name: "Attack from many clients at once", About: "More than 10 addresses misbehave at the same time.", Usual: "Critical"},
 
-	{ID: "query", Group: "Unusual behaviour", Name: "Unusual query", About: "Parameters or values a page does not normally get.", Usual: "Issue", Limit: "oddQueries", Unit: in5, Pages: true},
+	{ID: "query", Group: "Unusual behaviour", Name: "Unusual query", About: "Parameters or values a page does not normally get.", Usual: "Issue", Limit: "oddQueries", Unit: in5, Pages: true, Client: true},
 	{ID: "odd_queries", Group: "Unusual behaviour", Name: "Unusual queries from many addresses", About: "A rise in unusual queries across the site.", Usual: "Issue", Measure: true, Min: 20, Unit: "queries " + quiet},
-	{ID: "method", Group: "Unusual behaviour", Name: "Unusual method", About: "Request methods the site or page does not use.", Usual: "Issue", Limit: "oddMethods", Unit: in5, Pages: true},
-	{ID: "technology", Group: "Unusual behaviour", Name: "Technology mismatch", About: "Pages of a kind this site does not have, such as .php on an ASP.NET site.", Usual: "Risk", Limit: "wrongTech", Unit: in5, Pages: true},
+	{ID: "method", Group: "Unusual behaviour", Name: "Unusual method", About: "Request methods the site or page does not use.", Usual: "Issue", Limit: "oddMethods", Unit: in5, Pages: true, Client: true},
+	{ID: "technology", Group: "Unusual behaviour", Name: "Technology mismatch", About: "Pages of a kind this site does not have, such as .php on an ASP.NET site.", Usual: "Risk", Limit: "wrongTech", Unit: in5, Pages: true, Client: true},
 	{ID: "wrong_tech", Group: "Unusual behaviour", Name: "Technology mismatches from many addresses", About: "A rise in such requests across the site.", Usual: "Issue", Measure: true, Min: 20, Unit: "requests " + quiet},
 	{ID: "range", Group: "Unusual behaviour", Name: "Similar addresses", About: "Many addresses from one range at once.", Usual: "Risk, critical if they attack", Limit: "rangeClients", Unit: "addresses in one range in 10 minutes"},
-	{ID: "pair", Group: "Unusual behaviour", Name: "Paired addresses", About: "An unrelated address repeats another's rare requests, or shares its account.", Usual: "Issue", Pages: true},
+	{ID: "pair", Group: "Unusual behaviour", Name: "Paired addresses", About: "An unrelated address repeats another's rare requests, or shares its account.", Usual: "Issue", Pages: true, Client: true},
 
 	{ID: "access", Group: "Security of the site", Name: "Protected page opened without sign-in", About: "A page that normally refuses strangers answered one.", Usual: "Critical", Pages: true},
 	{ID: "newmethod", Group: "Security of the site", Name: "Page accepted a new method", About: "A page answered a kind of request it never accepted before.", Usual: "Issue", Pages: true},
 	{ID: "encryption", Group: "Security of the site", Name: "Weaker encryption", About: "Old TLS or no encryption, on a site that normally uses modern TLS.", Usual: "Risk"},
-	{ID: "account", Group: "Security of the site", Name: "Account used from a new place", About: "A new network and a new browser at the same time.", Usual: "Issue"},
+	{ID: "account", Group: "Security of the site", Name: "Account used from a new place", About: "A new network and a new browser at the same time.", Usual: "Issue", Client: true},
 
 	{ID: "config", Group: "Files on the server", Name: "Configuration file changed", About: "A watched file changed, appeared or disappeared.", Usual: "Issue, critical if everyone can write to it"},
-	{ID: "unsigned", Group: "Files on the server", Name: "Unsigned assembly", About: "A program file without any signature.", Usual: "Risk on the first check, issue when new, critical when it replaces a signed file"},
+	{ID: "unsigned", Group: "Files on the server", Name: "Unsigned assembly", About: "A program file without any signature, or signed with a certificate its maker created.", Usual: "Risk on the first check, issue when new, critical when it replaces a signed file"},
+	{ID: "replaced", Group: "Files on the server", Name: "Program file changed", About: "Any other new, changed or removed program file. Critical if another publisher signed it than before.", Usual: "Risk, critical when the signer changed"},
 	{ID: "altered", Group: "Files on the server", Name: "Assembly altered after signing", About: "The signature no longer matches the file.", Usual: "Critical"},
-	{ID: "lists", Group: "Files on the server", Name: "Whitelist or blacklist changed", About: "An entry or list file was added, changed or removed.", Usual: "Risk, critical when your entries were changed outside the monitor"},
-	{ID: "history", Group: "Files on the server", Name: "Change history altered", About: "The hash chain is broken.", Usual: "Critical"},
+	{ID: "lists", Group: "The monitor itself", Name: "Whitelist or blacklist changed", About: "An entry or list file was added, changed or removed.", Usual: "Risk, critical when your entries were changed outside the monitor", Locked: true},
+	{ID: "settings", Group: "The monitor itself", Name: "Settings changed", About: "A limit, rule or other setting of the monitor was changed.", Usual: "Risk, critical when changed outside the monitor", Locked: true},
+	{ID: "history", Group: "The monitor itself", Name: "Change history altered", About: "The hash chain is broken.", Usual: "Critical", Locked: true},
+	{ID: "signin", Group: "The monitor itself", Name: "Failed sign-ins to the monitor", About: "Someone keeps trying passwords for this dashboard.", Usual: "Issue", Locked: true},
+	{ID: "log", Group: "The monitor itself", Name: "Log missing, cut short or silent", About: "A followed log cannot be read, lost lines, or has been silent much longer than ever before.", Usual: "Issue"},
+	{ID: "habit", Group: "The monitor itself", Name: "Normal behaviour redefined", About: "The monitor learned that something it used to report is normal now.", Usual: "Risk, more for sensitive pages"},
 }
 
 // ruleOf turns the key of a request finding into its rule.
@@ -164,7 +171,8 @@ func cleanPages(what string, l []string) (out []string, err error) {
 	return out, nil
 }
 
-// spare removes findings on pages the user excepted from their rules.
+// spare sets findings aside on pages the user excepted from their rules. They
+// raise nothing any more, but stay on record as ignored.
 func (s *Settings) spare(r *parse.Record) {
 	if len(s.Tuning) == 0 || r.Threat&flaggable == 0 {
 		return
@@ -178,13 +186,7 @@ func (s *Settings) spare(r *parse.Record) {
 			id = shiftRule(r.Change)
 		}
 		if t := s.Tuning[id]; len(t.Except) > 0 && t.excepted(r.Path) {
-			r.Threat &^= n.T
-			if n.T == parse.Shift || n.T == parse.Pair {
-				r.Change = ""
-			}
-			if r.Threat&(parse.Odd|parse.Verb|parse.Alien) == 0 {
-				r.Note = ""
-			}
+			r.Threat = r.Threat&^n.T | n.T<<parse.Spared
 		}
 	}
 }
@@ -205,6 +207,9 @@ func (s *Settings) checkTuning() error {
 			return fmt.Errorf("unknown detection rule %q", id)
 		}
 		r := Catalog[i]
+		if r.Locked {
+			continue
+		}
 		if t.Severity != "" && ranks[t.Severity] == 0 {
 			return fmt.Errorf("%s: severity must be critical, warning or info", r.Name)
 		}

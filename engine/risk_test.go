@@ -127,7 +127,7 @@ func TestLevels(t *testing.T) {
 	set.TrustedIPs = nil
 	set.Tuning = map[string]Tuning{"sqli": {Off: true}}
 	e.SetSettings(set)
-	if l := rated(t, e, "9.9.9.9"); l[0] != 10 {
+	if l := rated(t, e, "9.9.9.9"); l[LevelIgnored] == 0 || l[LevelOK]+l[LevelIgnored] != 10 {
 		t.Fatal("rule off", l)
 	}
 	e.Close()
@@ -250,7 +250,7 @@ func TestTuning(t *testing.T) {
 		path string
 		was  parse.Threat
 		want parse.Threat
-	}{{"/p", parse.SQLi, 0}, {"/p/x", parse.SQLi, parse.SQLi}, {"/api/a/b", parse.XSS, 0}, {"/api/a", parse.XSS | parse.SQLi, parse.SQLi}} {
+	}{{"/p", parse.SQLi, parse.SQLi << parse.Spared}, {"/p/x", parse.SQLi, parse.SQLi}, {"/api/a/b", parse.XSS, parse.XSS << parse.Spared}, {"/api/a", parse.XSS | parse.SQLi, parse.SQLi | parse.XSS<<parse.Spared}} {
 		r := parse.Record{Path: x.path, Threat: x.was}
 		set := e.Settings()
 		set.spare(&r)

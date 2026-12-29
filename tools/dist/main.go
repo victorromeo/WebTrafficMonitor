@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -28,13 +29,24 @@ func main() {
 			fail(fmt.Errorf("unknown platform %q; use %s", p, strings.Join(platforms, ", ")))
 		}
 	}
+	sums := ""
 	for _, p := range want {
 		out, err := build(p)
 		if err != nil {
 			fail(fmt.Errorf("%s: %w", p, err))
 		}
+		b, err := os.ReadFile(out)
+		if err != nil {
+			fail(err)
+		}
+		sums += fmt.Sprintf("%x  %s\n", sha256.Sum256(b), filepath.Base(out))
 		fmt.Println(out)
 	}
+	// In the form that sha256sum --check reads.
+	if err := os.WriteFile(filepath.Join("dist", "SHA256SUMS"), []byte(sums), 0o644); err != nil {
+		fail(err)
+	}
+	fmt.Println(filepath.Join("dist", "SHA256SUMS"))
 }
 
 func fail(err error) {
@@ -60,7 +72,7 @@ func build(platform string) (string, error) {
 	if err := c.Run(); err != nil {
 		return "", err
 	}
-	files := []string{bin, "README.md", "THIRD-PARTY.md", "LICENSE"}
+	files := []string{bin, "README.md", "SECURITY.md", "THIRD-PARTY.md", "LICENSE"}
 	if goos == "linux" {
 		files = append(files, "wtm.service")
 	}

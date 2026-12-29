@@ -33,14 +33,16 @@ type Alert struct {
 	Advice     string   `json:"advice"`
 	Acked      bool     `json:"acked"`
 	Places     []Place  `json:"places,omitempty"`
-	Grade      int      `json:"grade"`            // rises when the incident gets worse
-	Update     bool     `json:"update,omitempty"` // passed on before; it got worse since
+	Clients    []string `json:"clients,omitempty"` // every address, when there are many
+	Grade      int      `json:"grade"`             // rises when the incident gets worse
+	Update     bool     `json:"update,omitempty"`  // passed on before; it got worse since
 
 	key     string
 	quiet   int
 	judged  string // worst severity so far, for clients
 	sign    int    // the worst sign of attack so far, for clients; higher is worse
 	told    int    // the grade when it was passed on to notify, or 0
+	event   bool   // made from an Event
 	signals map[string]uint32
 	slow    map[string]bool // signals that took 24 hours to add up
 }
@@ -71,6 +73,7 @@ type ipWin struct {
 	rate  float64 // slow average of requests a minute
 	since int64
 	last  int64
+	proxy bool // everything came through it at first
 }
 
 // detector walks a source minute by minute. It holds no clock: live traffic
@@ -100,6 +103,7 @@ type detector struct {
 type slowWin struct {
 	at   [24]int64 // hours
 	n    [24][nAttack + 1]uint32
+	ok   [24]parse.Threat    // what was answered with success
 	told [nAttack + 1]uint32 // the total when it was last reported
 }
 
@@ -108,13 +112,30 @@ const slowLanded = nAttack // the place of successful command injections
 func (w *slowWin) add(t int64, row *IPStat) {
 	i := t / 60 % 24
 	if w.at[i] != t/60 {
-		w.at[i], w.n[i] = t/60, [nAttack + 1]uint32{}
+		w.at[i], w.n[i], w.ok[i] = t/60, [nAttack + 1]uint32{}, 0
 	}
 	for k := range nAttack {
 		w.n[i][k] += row.Threat[k]
 	}
 	w.n[i][slowLanded] += row.Landed
+	if !row.sameAnswers() {
+		w.ok[i] |= row.OKWhat
+	}
 }
+
+// reached lists the kinds of attack answered with success in 24 hours.
+func (w *slowWin) reached(t int64) (what parse.Threat) {
+	for i := range w.at {
+		if t/60-w.at[i] < 24 {
+			what |= w.ok[i]
+		}
+	}
+	return
+}
+
+// sameAnswers says whether all attacks got the very same page, which a site
+// that answers everything with success does.
+func (s *IPStat) sameAnswers() bool { return s.AttackOK >= 3 && !s.OKVaries && s.Landed == 0 }
 
 func (w *slowWin) total(t int64) (sum [nAttack + 1]uint32) {
 	for i := range w.at {
@@ -146,8 +167,17 @@ func (d *detector) slowSums(t int64, row *IPRow, partial bool) (*slowWin, [nAtta
 					delete(d.slow, k)
 				}
 			}
-			if len(d.slow) >= maxSlow {
-				return nil, [nAttack + 1]uint32{}
+			if len(d.slow) >= maxSlow { // make room by dropping who was quiet longest
+				last := make(map[string]int64, len(d.slow))
+				for k, x := range d.slow {
+					last[k] = slices.Max(x.at[:])
+				}
+				forgetOldest(last)
+				for k := range d.slow {
+					if _, ok := last[k]; !ok && len(d.slow) > maxSlow/2 {
+						delete(d.slow, k)
+					}
+				}
 			}
 		}
 		w = &slowWin{}
@@ -319,15 +349,19 @@ func factorsOf(sensitivity string) (z, ratio float64) {
 	return 6, 2
 }
 
+func alertID(source, key string, t int64) string {
+	return fmt.Sprintf("%016x", hash64(fmt.Sprintf("%s|%s|%d", source, key, t)))
+}
+
 func (e *Engine) raise(s *Source, d *detector, key string, t int64, a Alert) *Alert {
-	if !d.set.tune(&a) {
+	if !d.set.tune(&a) || a.Client != "" && len(a.Rules) > 0 && !slices.ContainsFunc(a.Rules, func(r string) bool { return !d.set.silenced(r, a.Client, t*minuteMS) }) {
 		return &a // switched off: the caller fills it in, and nobody sees it
 	}
 	x := d.open[key]
 	if x == nil {
 		a.key, a.Source, a.SourceName, a.Open = key, s.ID, s.Name, true
 		a.Start, a.Last = t*minuteMS, t*minuteMS
-		a.ID = fmt.Sprintf("%016x", hash64(fmt.Sprintf("%s|%s|%d", s.ID, key, t)))
+		a.ID = alertID(s.ID, key, t)
 		_, a.Acked = e.acks[a.ID]
 		if a.Evidence == nil {
 			a.Evidence = []string{}
@@ -650,7 +684,9 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 			continue
 		}
 		wait := 5
-		if k == "blacklist" || k == "unreadable" {
+		if strings.HasPrefix(k, "security:access:") {
+			wait = day // the page stays marked as protected, so this can last
+		} else if k == "blacklist" || k == "unreadable" {
 			wait = 60 // these come back all day; one alert is enough
 		}
 		if a.quiet++; a.quiet >= wait {
@@ -701,7 +737,13 @@ func (e *Engine) stepClients(s *Source, d *detector, t int64, m *Minute, hit map
 			if w.rate == 0 {
 				w.rate = float64(row.Req)
 			}
-			w.rate += (float64(row.Req) - w.rate) / 30
+			// Above the limit, heavy use takes hours to become normal, so
+			// nobody gets there by climbing slowly.
+			pace := 30.
+			if row.Req > uint32(d.set.FloodPerMin) && t-d.first >= 60 {
+				pace = 720
+			}
+			w.rate += (float64(row.Req) - w.rate) / pace
 		}
 	}
 	if !partial && t%10 == 0 {
@@ -716,6 +758,20 @@ func (e *Engine) stepClients(s *Source, d *detector, t int64, m *Minute, hit map
 			if slices.Max(w.at[:]) < t/60-24 {
 				delete(d.slow, k)
 			}
+		}
+	}
+	if a := d.open["distributed"]; a != nil && hit["distributed"] && len(a.Clients) != len(a.signals) {
+		who := make([]string, 0, len(a.signals))
+		for ip := range a.signals {
+			who = append(who, ip)
+		}
+		slices.Sort(who)
+		a.Clients, a.Evidence = who, []string{}
+		for i := 0; i < len(who) && i < 100; i += 10 {
+			a.Evidence = append(a.Evidence, "Addresses: "+strings.Join(who[i:min(i+10, len(who))], ", "))
+		}
+		if len(who) > 100 {
+			a.Evidence = append(a.Evidence, fmt.Sprintf("and %d more; the alert file has them all", len(who)-100))
 		}
 	}
 	e.exposed(s, d, t, m, hit)
@@ -824,6 +880,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 		slow.told[i] = max(day[i], 1)
 		return true
 	}
+	off := func(rule string) bool { return set.tuning(rule).Off || set.silenced(rule, row.K, t*minuteMS) }
 	for i, n := range parse.ThreatNames {
 		lim := uint32(set.AttackHits)
 		if n.T == parse.Probe || n.T == parse.Tool {
@@ -835,7 +892,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 		} else if n.T == parse.Alien {
 			lim = uint32(set.WrongTech)
 		}
-		if n.T == parse.Shift || n.T == parse.Pair || set.tuning(n.Key).Off {
+		if n.T == parse.Shift || n.T == parse.Pair || off(n.Key) {
 			continue // these have alerts of their own
 		}
 		if sum.Threat[i] >= lim {
@@ -859,16 +916,20 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 			sig[n.Name], long[n.Name] = day[i], true
 		}
 	}
-	if sum.Login >= uint32(set.LoginAttempts) && !set.tuning("guessing").Off {
+	if sum.Login >= uint32(set.LoginAttempts) && !off("guessing") {
 		sig["Password guessing"] = sum.Login
 	}
-	if sum.N404 >= uint32(set.NotFound) && sum.N404*2 > sum.Req && !set.tuning("scanning").Off {
+	if sum.N404 >= uint32(set.NotFound) && sum.N404*2 > sum.Req && !off("scanning") {
 		sig["Scanning for pages"] = sum.N404
 	}
-	if row.Req >= uint32(set.FloodPerMin) && !set.tuning("flood").Off {
+	if row.Req >= uint32(set.FloodPerMin) && !off("flood") {
 		usual := t-w.since >= 30 && float64(row.Req) < 3*w.rate
-		proxy := row.Req*100 >= m.Req*95 && t-d.first < 30 // everything comes through one address
-		if !usual && !proxy {
+		most := row.Req*100 >= m.Req*95 // everything comes through one address
+		if most && t-d.first < 30 {
+			w.proxy = true
+		}
+		// However steady, ten times the limit is never normal for a visitor.
+		if !(w.proxy && most) && (!usual || row.Req >= 10*uint32(set.FloodPerMin)) {
 			sig["Request flood"] = row.Req
 		}
 	}
@@ -892,7 +953,6 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 			a.signals[row.K] = 1
 			a.Peak = float64(len(a.signals))
 			a.Detail = fmt.Sprintf("%d more clients misbehaved while at least 10 others were already being reported.", len(a.signals))
-			a.Evidence = []string{"Most recent: " + row.K}
 			return
 		}
 	}
@@ -941,7 +1001,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 	if sum.Sample != "" && (len(a.Evidence) == 0 || sum.AttackOK > 0) {
 		a.Evidence = []string{"Example: " + sum.Sample}
 	}
-	catchAll := sum.AttackOK >= 3 && !sum.OKVaries && sum.Landed == 0
+	catchAll := sum.sameAnswers()
 	if sum.AttackOK > 0 && !catchAll {
 		a.Evidence = []string{a.Evidence[0], fmt.Sprintf("%d of its attack requests were answered with success, such as %s", sum.AttackOK, sum.OKSample)}
 	}
@@ -970,7 +1030,13 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 	}
 	// Each sign is as serious as its rule says; the worst one counts.
 	many := func(k string, limit int) bool { return a.signals[k] >= uint32(limit)*10 }
-	reached := sum.AttackOK > 0 && !catchAll
+	won := parse.Threat(0) // what was answered with success, by something other than one page for everything
+	if !catchAll {
+		won = sum.OKWhat
+	}
+	if slow != nil {
+		won |= slow.reached(t)
+	}
 	sev := ""
 	a.Rules = a.Rules[:0]
 	for _, x := range l {
@@ -983,7 +1049,9 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 			case x.k == "Technology mismatch":
 				v = "info"
 			case x.k == "Password guessing" && many(x.k, set.LoginAttempts), x.k == "Request flood" && many(x.k, set.FloodPerMin),
-				(x.k == "SQL injection" || x.k == "Command or code injection") && x.n >= 20 && reached:
+				x.k == "Command or code injection" && (sum.Landed > 0 || day[slowLanded] > 0),
+				x.k == "SQL injection" && won&parse.SQLi != 0, x.k == "Path traversal" && won&parse.Traversal != 0,
+				x.k == "Cross-site scripting" && x.n >= 20 && won&parse.XSS != 0:
 				v = "critical"
 			}
 		}
@@ -1004,7 +1072,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 	case "Unusual query":
 		a.Advice = "Compare these with what the page expects. Reject unknown parameters and wrong value types in the application."
 	case "Request flood":
-		a.Advice = "If you do not recognise this client, block it or turn on rate limiting. If you do, add it to the whitelist."
+		a.Advice = "If you do not recognise this client, block it or turn on rate limiting. If you do, silence this rule for it."
 	default:
 		a.Advice = "Block this address. Review the requests that were answered with success, because those reached your application."
 	}
@@ -1166,7 +1234,7 @@ func (e *Engine) detectAll(s *Source) {
 		k := a.key + fmt.Sprint(a.Start/hourMS)
 		known[k] = max(known[k], a.told)
 	}
-	s.alerts, s.stale, s.lastRe = nil, false, time.Now()
+	s.alerts, s.stale, s.lastRe, s.fresh = nil, false, time.Now(), true
 	s.det = newDetector(e.set, s.oldest/minuteMS)
 	e.advance(s)
 	if len(s.Paths) == 0 { // nothing more is coming, so judge the last minute too
@@ -1178,6 +1246,7 @@ func (e *Engine) detectAll(s *Source) {
 	for _, a := range s.alerts {
 		a.told = known[a.key+fmt.Sprint(a.Start/hourMS)]
 	}
+	e.eventAlerts(s)
 	e.tell(s)
 }
 
@@ -1225,6 +1294,9 @@ func (e *Engine) detectLive() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, s := range e.sources {
+		if s.fresh && s.busy == 0 {
+			e.eventAlerts(s)
+		}
 		if s.busy > 0 || s.det == nil || len(s.Paths) == 0 {
 			continue
 		}

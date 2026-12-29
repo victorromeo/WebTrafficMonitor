@@ -18,6 +18,9 @@ func events(e *Engine) string {
 	st := e.Configs()
 	var l []string
 	for i := len(st.Records) - 1; i >= 0; i-- {
+		if st.Records[i].Path == settingsPath {
+			continue // checked in changes_test.go
+		}
 		l = append(l, st.Records[i].Event+" "+filepath.Base(st.Records[i].Path))
 	}
 	return strings.Join(l, ", ")
@@ -53,7 +56,7 @@ func TestConfigChain(t *testing.T) {
 		t.Error("the first look must not raise alerts")
 	}
 	e.ScanConfigs()
-	if n := e.Configs().Chain.Records; n != 3 {
+	if n := e.Configs().Chain.Records; n != 5 { // with two about the settings
 		t.Errorf("an unchanged scan added records: %d", n)
 	}
 	// Same size and time stamps, different content.

@@ -19,6 +19,7 @@ import (
 const (
 	maxProgram    = 1 << 30
 	lostSignature = "was signed before: "
+	otherSigner   = "has another signer than before: "
 )
 
 func isProgram(p string) bool {
@@ -135,6 +136,10 @@ func verdict(p string, i *asm.Info, own []string) string {
 		return "own"
 	case i.Unsigned():
 		return "unsigned"
+	case i.Authenticode == asm.Valid && i.SelfSigned && isOwn(p, own):
+		return "own"
+	case i.Authenticode == asm.Valid && i.SelfSigned:
+		return "selfmade"
 	case i.Authenticode == asm.None:
 		return "named"
 	case i.Authenticode == asm.Unknown:
@@ -159,7 +164,7 @@ func programAlert(recs []ConfigRecord, own []string) (Alert, bool) {
 		v := verdict(r.Path, r.Asm, own)
 		if gone := strings.HasPrefix(r.Note, lostSignature); v == "altered" {
 			altered = append(altered, r)
-		} else if v == "unsigned" || v == "own" && gone {
+		} else if v == "unsigned" || v == "selfmade" || (v == "own" || v == "named") && gone {
 			unsigned = append(unsigned, r)
 			lost = lost || gone
 		} else {
@@ -191,7 +196,7 @@ func programAlert(recs []ConfigRecord, own []string) (Alert, bool) {
 	case lost:
 		a.Severity = "critical"
 		a.Title = "A signed assembly was replaced by an unsigned one"
-		a.Detail = "Publishers that sign their files keep doing so. An unsigned replacement is a common way to hide a backdoor."
+		a.Detail = "Publishers that sign their files keep doing so. A replacement without a publisher's signature, or with a certificate someone made for themselves, is a common way to hide a backdoor."
 		a.Advice = "Check whether this was your own release. If not, restore the original file and look for other changes made at the same time."
 	case first:
 		a.Severity = "info"
@@ -216,6 +221,100 @@ func programAlert(recs []ConfigRecord, own []string) (Alert, bool) {
 		}
 		t := r.Path + ": " + describe(r.Asm)
 		if strings.HasPrefix(r.Note, lostSignature) {
+			t += "; it " + r.Note
+		}
+		a.Evidence = append(a.Evidence, t)
+	}
+	return a, true
+}
+
+// signerChange explains how a new version of a file is signed less well, or by
+// someone else, than the one before it.
+func signerChange(a, b *asm.Info) string {
+	if a == nil || b == nil || a.Unsigned() || a.Altered() {
+		return ""
+	}
+	proper := func(i *asm.Info) bool { return i.Authenticode == asm.Valid && !i.SelfSigned }
+	switch {
+	case b.Unsigned() || b.Altered() || proper(a) && !proper(b):
+		return lostSignature + describe(a)
+	case a.Signer != b.Signer:
+		return otherSigner + describe(a)
+	case a.Issuer != "" && b.Issuer != "" && a.Issuer != b.Issuer:
+		return otherSigner + describe(a) + ", with a certificate from " + a.Issuer
+	}
+	return ""
+}
+
+// replacedAlert covers every change to a program file that programAlert does
+// not. A valid signature alone does not make a change expected.
+func replacedAlert(recs []ConfigRecord, own []string) (Alert, bool) {
+	verbs := map[string]string{"added": "is new", "changed": "changed", "removed": "was removed", "permissions": "has new permissions", "unreadable": "can no longer be read"}
+	var hit []ConfigRecord
+	sev, other := "info", ""
+	for _, r := range recs {
+		if r.Time != recs[0].Time {
+			break
+		}
+		if !isProgram(r.Path) || verbs[r.Event] == "" {
+			continue
+		}
+		if r.Asm != nil && (r.Event == "added" || r.Event == "changed") {
+			v := verdict(r.Path, r.Asm, own)
+			if v == "altered" || v == "unsigned" || v == "selfmade" || strings.HasPrefix(r.Note, lostSignature) {
+				continue // programAlert has these
+			}
+			if v == "unknown" {
+				sev = worse(sev, "warning")
+			}
+		}
+		if strings.HasPrefix(r.Note, otherSigner) {
+			sev, other = "critical", filepath.Base(r.Path)
+		}
+		if r.Event == "unreadable" {
+			sev = worse(sev, "warning")
+		}
+		if r.Event == "permissions" && opened(r.Event, r.Mode) && !opened(r.Event, r.Was) {
+			sev = "critical"
+		}
+		hit = append(hit, r)
+	}
+	if len(hit) == 0 {
+		return Alert{}, false
+	}
+	a := Alert{Rules: []string{"replaced"}, ID: "r" + recs[0].Hash[:15], SourceName: "Application files", Kind: "assembly", Metric: "assemblies", Severity: sev, Start: recs[0].at(), Last: recs[0].at(), Peak: float64(len(hit)), Evidence: []string{},
+		Title: fmt.Sprintf("%d program files changed", len(hit)), Detail: "These changes in the application folder were found at the same moment.",
+		Advice: "If you just released a new version, there is nothing to do. If not, find out who can write to this folder."}
+	if len(hit) == 1 {
+		a.Path, a.Title = hit[0].Path, "Program file "+verbs[hit[0].Event]+": "+filepath.Base(hit[0].Path)
+		a.Detail = hit[0].Path + " " + verbs[hit[0].Event] + "."
+	}
+	if other != "" {
+		a.Title = "Program file now signed by someone else: " + other
+		a.Detail = "Anyone can sign a file, so a valid signature by another signer proves nothing by itself."
+		a.Advice = "Check whether the publisher really changed its certificate. If not, restore the original file and look for other changes made at the same time."
+	}
+	slices.SortStableFunc(hit, func(x, y ConfigRecord) int { // the reason for the alert first
+		first := func(r ConfigRecord) int {
+			if strings.HasPrefix(r.Note, otherSigner) {
+				return 0
+			}
+			return 1
+		}
+		return first(x) - first(y)
+	})
+	for i, r := range hit {
+		if i == 8 {
+			a.Evidence = append(a.Evidence, fmt.Sprintf("and %d more, listed under Config files", len(hit)-8))
+			break
+		}
+		t := r.Path + " " + verbs[r.Event]
+		if r.Event == "permissions" {
+			t += " from " + r.Was + " to " + r.Mode
+		} else if r.Asm != nil {
+			t += ": " + describe(r.Asm)
+		}
+		if r.Note != "" {
 			t += "; it " + r.Note
 		}
 		a.Evidence = append(a.Evidence, t)

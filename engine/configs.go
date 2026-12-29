@@ -35,7 +35,7 @@ const ChainName = "config-chain.jsonl"
 type ConfigRecord struct {
 	Seq     int64     `json:"seq"`
 	Time    string    `json:"time"`  // RFC 3339, UTC
-	Event   string    `json:"event"` // watch, watch-app, baseline, changed, permissions, added, removed, unreadable, unwatch, unwatch-app, tampered, list, list-changed, list-removed, list-restored
+	Event   string    `json:"event"` // watch, watch-app, baseline, changed, permissions, added, removed, unreadable, unwatch, unwatch-app, tampered, list, list-changed, list-removed, list-restored, settings, settings-changed, settings-watch, settings-restored, signin
 	Path    string    `json:"path"`
 	SHA256  string    `json:"sha256,omitempty"`
 	Size    int64     `json:"size"`
@@ -172,12 +172,12 @@ func (c *configs) apply(r *ConfigRecord) {
 			}
 		}
 		return
-	case "tampered":
+	case "tampered", "signin":
 		return
 	case "list-removed":
 		delete(c.lists, r.Path)
 		return
-	case "list", "list-changed", "list-restored":
+	case "list", "list-changed", "list-restored", "settings", "settings-changed", "settings-watch", "settings-restored":
 		c.lists[r.Path] = listState{r.SHA256, r.Size, r.Seq, r.Time}
 		return
 	}
@@ -448,8 +448,8 @@ func (e *Engine) compare(specs []watched) ([]ConfigRecord, string) {
 				r.Event = "baseline"
 			case old.sha != l.sha:
 				r.Event, r.Was = "changed", old.sha
-				if a, b := old.asm, l.asm; a != nil && b != nil && !a.Unsigned() && !a.Altered() && (b.Unsigned() || b.Altered()) {
-					r.Note = lostSignature + describe(a)
+				if why := signerChange(old.asm, l.asm); why != "" {
+					r.Note = why
 				} else if old.mode != l.mode {
 					r.Note = "permissions also changed from " + old.mode + " to " + l.mode
 				}
@@ -636,6 +636,14 @@ func configAlerts(recs []ConfigRecord, set *Settings) []Alert {
 		tampered := false
 		if a, ok := programAlert(recs[i:], own); ok && set.tune(&a) {
 			out = append(out, a)
+		}
+		if a, ok := replacedAlert(recs[i:], own); ok && set.tune(&a) {
+			out = append(out, a)
+		}
+		for k := i; k < len(recs) && recs[k].Time == recs[i].Time; k++ {
+			if a, ok := signinAlert(&recs[k]); ok {
+				out = append(out, a)
+			}
 		}
 		for k := i; k < len(recs) && recs[k].Time == recs[i].Time; k++ {
 			if a, ok := listAlert(&recs[k]); ok && set.tune(&a) {

@@ -39,6 +39,7 @@ type Info struct {
 	Authenticode string `json:"authenticode"`
 	Signer       string `json:"signer,omitempty"`
 	SelfSigned   bool   `json:"selfSigned,omitempty"`
+	Issuer       string `json:"issuer,omitempty"` // who gave the signer its certificate
 	StrongName   string `json:"strongName"`
 }
 
@@ -63,6 +64,7 @@ type image struct {
 	checksum int64 // file offset of the checksum field
 	secEntry int64 // and of the security directory entry
 	headers  int64
+	issuer   string
 }
 
 // Read inspects a file. Damaged files give an error, never a panic.
@@ -229,7 +231,7 @@ func (im *image) authenticode(info *Info) {
 		return
 	}
 	state, who, self := im.checkPKCS7(b[8:l], skip{at, n})
-	info.Authenticode, info.Signer, info.SelfSigned = state, who, self
+	info.Authenticode, info.Signer, info.SelfSigned, info.Issuer = state, who, self, im.issuer
 }
 
 func (im *image) checkPKCS7(b []byte, table skip) (state, signer string, self bool) {
@@ -258,6 +260,9 @@ func (im *image) checkPKCS7(b []byte, table skip) (state, signer string, self bo
 			signer = cert.Subject.Organization[0]
 		}
 		self = bytes.Equal(cert.RawIssuer, cert.RawSubject)
+		if im.issuer = cert.Issuer.CommonName; im.issuer == "" && len(cert.Issuer.Organization) > 0 {
+			im.issuer = cert.Issuer.Organization[0]
+		}
 	}
 	// 1. The signed content holds the hash of this file.
 	var id indirect

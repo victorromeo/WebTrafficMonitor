@@ -20,10 +20,26 @@ type Posture struct {
 	Verbs    map[string]*Verb
 	Total    int64 // requests seen
 	Accounts map[string]*Account
-	TLS      [5]int64 // requests by parse.TLS level
-	OldTLS   int64    // successful requests over an outdated protocol
-	Plain    int64    // successful requests without encryption, on a site that has it
+	TLS      [5]int64         // requests by parse.TLS level
+	OldTLS   int64            // successful requests over an outdated protocol
+	Plain    int64            // successful requests without encryption, on a site that has it
+	SignedIn map[uint32]int64 // clients that signed in through a form, and when they were last seen inside
+	sent     map[uint32]sentAway
+	told     func(at int64, page, detail, severity string)
 }
+
+// sentAway is a redirect that may turn out to lead to the sign-in page. The
+// log does not say where a redirect goes, but the visitor's next request does.
+type sentAway struct {
+	page string
+	at   int64
+}
+
+const (
+	followTime  = 15_000 // ms between a redirect and the request it causes
+	sessionTime = 30 * 24 * hourMS
+	maxSignedIn = 20_000
+)
 
 // PageAccess is what normally happens to requests for one page.
 type PageAccess struct {
@@ -34,7 +50,10 @@ type PageAccess struct {
 	SignedIn int // served to a named user
 	Clients  []uint32
 	Methods  map[string]int
-	Broke    []uint32 // clients that recently got something the page never gave before
+	Broke    Drift // who uses a method the page did not accept before
+	ToLogin  int   // strangers sent to the sign-in page
+	Let      int   // strangers served since
+	Gated    bool  // whether strangers are normally sent to the sign-in page
 }
 
 // Account is where one user name is normally used.
@@ -73,7 +92,8 @@ func network(ip string) string {
 }
 
 // check returns "kind|page or account|explanation", or "".
-func (ps *Posture) check(r *parse.Record, agent string, country func(string) string) string {
+// login says that the request is for a sign-in page.
+func (ps *Posture) check(r *parse.Record, agent string, login bool, country func(string) string) string {
 	if ps.Pages == nil {
 		ps.Pages, ps.Accounts = map[string]*PageAccess{}, map[string]*Account{}
 	}
@@ -88,6 +108,7 @@ func (ps *Posture) check(r *parse.Record, agent string, country func(string) str
 	}
 
 	moved := r.Status >= 300 && r.Status < 400 && !served
+	inside := ps.signIn(r, client, login, moved)
 	if served || refused || moved {
 		key := pageKey(r.Path)
 		pg := ps.Pages[key]
@@ -99,7 +120,7 @@ func (ps *Posture) check(r *parse.Record, agent string, country func(string) str
 			ps.Pages[strings.Clone(key)] = pg
 		}
 		known := len(pg.Clients) >= 5
-		broke := false
+		broke, method := false, false
 		if served && r.User == "" && r.Method != "OPTIONS" {
 			if known && pg.Refused >= refusedPages && pg.Served*100 < pg.N*3 {
 				say("access", key, "%s normally refuses access (%d of %d requests), but this one was answered with success", key, pg.Refused, pg.N)
@@ -107,19 +128,26 @@ func (ps *Posture) check(r *parse.Record, agent string, country func(string) str
 			} else if known && pg.SignedIn >= refusedPages && pg.SignedIn*100 > pg.Served*97 {
 				say("access", key, "%s is normally only served to signed-in users, but this request had no user", key)
 				broke = true
+			} else if pg.Gated && !inside && !login {
+				say("access", key, "%s normally sends strangers to the sign-in page (%d times), but this one was answered with success", key, pg.ToLogin)
 			}
+			if !inside && !login && pg.ToLogin > 0 {
+				pg.Let++
+			}
+			ps.gate(key, pg, r.Time)
 		}
 		if served && len(pg.Clients) >= readyClients && pg.Hits >= readyQueries && pg.Methods[r.Method] == 0 && r.Method != "HEAD" && r.Method != "OPTIONS" {
 			say("method", key, "%s accepted a %s request, a method it has not used before", key, clip(r.Method, 16))
+			method = !broke
 			broke = true
 		}
-		// The first few clients do not change what is normal. If many get the
-		// same treatment, the site itself has changed and that is the new rule.
+		// Several networks can make a method normal in time. A page that was
+		// protected stays so: only the user can say that it is public now.
 		learn := !broke
-		if broke {
-			if pg.Broke = note(pg.Broke, client, adoptClients); len(pg.Broke) >= adoptClients {
-				learn, pg.Broke = true, nil
-				pg.N, pg.Hits, pg.Refused, pg.Served, pg.SignedIn = 0, 0, 0, 0, 0
+		if broke && method && pg.Broke.add(r.IP, r.Time, adoptNets, habitTime) {
+			learn, pg.Broke = true, Drift{}
+			if ps.told != nil {
+				ps.told(r.Time, key, fmt.Sprintf("%s did not accept %s requests before. It answered them for %d networks over more than a day, so they now count as normal.", key, clip(r.Method, 16), adoptNets), "info")
 			}
 		}
 		if learn {
@@ -213,6 +241,71 @@ func newCountry(cc string, before []string) string {
 		l = append(l, geo.CountryName(c))
 	}
 	return fmt.Sprintf(", and from %s for the first time (before: %s)", geo.CountryName(cc), strings.Join(l, ", "))
+}
+
+// signIn follows who is sent to the sign-in page and who gets through it. It
+// says whether a client has signed in.
+func (ps *Posture) signIn(r *parse.Record, client uint32, login, moved bool) bool {
+	if ps.sent == nil {
+		ps.sent = map[uint32]sentAway{}
+	}
+	if ps.SignedIn == nil {
+		ps.SignedIn = map[uint32]int64{}
+	}
+	if login {
+		if x, ok := ps.sent[client]; ok && r.Method == "GET" && r.Time-x.at <= followTime && x.at-r.Time <= followTime {
+			if pg := ps.Pages[x.page]; pg != nil && r.User == "" {
+				pg.ToLogin++
+				ps.gate(x.page, pg, r.Time)
+			}
+			delete(ps.sent, client)
+		}
+		// A form that was accepted leads somewhere else; a refused one is
+		// shown again.
+		if r.Method == "POST" && moved {
+			if len(ps.SignedIn) >= maxSignedIn {
+				forgetOldest(ps.SignedIn)
+			}
+			ps.SignedIn[client] = r.Time
+		}
+	} else if moved && r.Method == "GET" && r.User == "" {
+		if len(ps.sent) >= maxSignedIn {
+			clear(ps.sent)
+		}
+		ps.sent[client] = sentAway{strings.Clone(pageKey(r.Path)), r.Time}
+	}
+	at, ok := ps.SignedIn[client]
+	if ok && r.Time-at > sessionTime {
+		delete(ps.SignedIn, client)
+		return false
+	}
+	if ok {
+		ps.SignedIn[client] = max(at, r.Time)
+	}
+	return ok
+}
+
+// gate decides whether a page normally sends strangers to the sign-in page.
+func (ps *Posture) gate(key string, pg *PageAccess, at int64) {
+	was := pg.Gated
+	pg.Gated = pg.ToLogin >= refusedPages && pg.Let*100 < pg.ToLogin*3
+	if was && !pg.Gated && ps.told != nil {
+		ps.told(at, key, fmt.Sprintf("%s used to send strangers to the sign-in page. It has now answered %d of them with success, so the monitor no longer treats it as protected.", key, pg.Let), "critical")
+	}
+}
+
+// forgetOldest removes about a quarter of the entries, the oldest first.
+func forgetOldest[K comparable](m map[K]int64) {
+	at := make([]int64, 0, len(m))
+	for _, t := range m {
+		at = append(at, t)
+	}
+	slices.Sort(at)
+	for k, t := range m {
+		if t <= at[len(at)/4] {
+			delete(m, k)
+		}
+	}
 }
 
 func (ps *Posture) trim() {

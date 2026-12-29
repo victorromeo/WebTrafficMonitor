@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,9 +14,11 @@ type hit struct {
 }
 
 // site writes 3000 ordinary requests by 100 visitors, then a scanner's.
-func site(pages []hit, scan []hit) string {
+func site(pages []hit, scan []hit) string { return siteOver(10*time.Second, pages, scan) }
+
+func siteOver(step time.Duration, pages []hit, scan []hit) string {
 	var b strings.Builder
-	t0 := time.Now().Add(-10 * time.Hour).Truncate(time.Minute)
+	t0 := time.Now().Add(-3600 * step).Truncate(time.Minute)
 	put := func(at time.Time, ip string, h hit) {
 		size := fmt.Sprint(h.bytes)
 		if h.bytes < 0 {
@@ -24,10 +27,10 @@ func site(pages []hit, scan []hit) string {
 		fmt.Fprintf(&b, "%s - - [%s] \"GET %s HTTP/1.1\" %d %s \"-\" \"Mozilla/5.0 Chrome/143.0\"\n", ip, at.Format("02/Jan/2006:15:04:05 -0700"), h.path, h.status, size)
 	}
 	for i := range 3000 {
-		put(t0.Add(time.Duration(i)*10*time.Second), fmt.Sprintf("240.1.%d.7", i%100), pages[i%len(pages)])
+		put(t0.Add(time.Duration(i)*step), fmt.Sprintf("240.1.%d.7", i%100), pages[i%len(pages)])
 	}
 	for i, h := range scan {
-		put(t0.Add(9*time.Hour+time.Duration(i)*5*time.Second), "203.0.113.5", h)
+		put(t0.Add(3240*step+time.Duration(i)*5*time.Second), "203.0.113.5", h)
 	}
 	return b.String()
 }
@@ -85,9 +88,17 @@ func TestTechnologyMismatch(t *testing.T) {
 // A file on the sensitive list that every visitor loads is part of the site,
 // but a leaked secret stays an attack however many fetch it.
 func TestHabitualFiles(t *testing.T) {
-	e := imported(t, site([]hit{{"/", 200, 900}, {"/jenkins/job", 200, 5000}, {"/.env", 200, 300}}, []hit{{"/jenkins/job", 200, 5000}, {"/.env", 200, 300}}))
+	e := imported(t, siteOver(2*time.Minute, []hit{{"/", 200, 900}, {"/jenkins/job", 200, 5000}, {"/.env", 200, 300}}, []hit{{"/jenkins/job", 200, 5000}, {"/.env", 200, 300}}))
 	f, _ := e.Search(Filter{Threat: "probe", IP: "203.0.113.5", To: time.Now().UnixMilli()})
 	if f.Matched != 1 || f.Requests[0].URI != "/.env" {
 		t.Fatalf("%+v", f.Requests)
+	}
+	if !slices.ContainsFunc(alerts(e), func(a Alert) bool { return a.Kind == "habit" && a.Path == "/jenkins/job" }) {
+		t.Error("nobody was told that /jenkins/job counts as ordinary now")
+	}
+	// One afternoon is not enough, and one network never is.
+	e = imported(t, site([]hit{{"/", 200, 900}, {"/jenkins/job", 200, 5000}}, []hit{{"/jenkins/job", 200, 5000}}))
+	if f, _ := e.Search(Filter{Threat: "probe", IP: "203.0.113.5", To: time.Now().UnixMilli()}); f.Matched != 1 {
+		t.Error("learned within hours")
 	}
 }

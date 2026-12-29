@@ -75,7 +75,7 @@ func (j *job) run(o parse.Options) parsed {
 			if pr == nil || !pr.Parse(l, &r) || r.Time > limit {
 				p.bad++
 				if p.badEx == "" {
-					p.badEx = clip(l, 300)
+					p.badEx = clip(parse.MaskText(clip(l, 1000)), 300)
 				}
 				if pr == nil {
 					continue
@@ -88,7 +88,7 @@ func (j *job) run(o parse.Options) parsed {
 					if n := len(p.lost); n > 0 && p.lost[n-1].at == near {
 						p.lost[n-1].n++
 					} else {
-						p.lost = append(p.lost, lostLine{near, 1, clip(l, 300)})
+						p.lost = append(p.lost, lostLine{near, 1, clip(parse.MaskText(clip(l, 1000)), 300)})
 					}
 					continue
 				}
@@ -166,6 +166,7 @@ func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Read
 	buf := make([]byte, blockSize)
 	var carry []byte
 	skipping := false
+	dropped := int64(0) // bytes of an overlong line that are not kept
 	var rerr error
 	for rerr == nil && ctx.Err() == nil {
 		var n int
@@ -176,9 +177,13 @@ func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Read
 		data := buf[:n]
 		cut := bytes.LastIndexByte(data, '\n')
 		if cut < 0 {
-			carry = append(carry, data...)
+			if !skipping {
+				carry = append(carry, data...)
+			} else {
+				dropped += int64(n)
+			}
 			if len(carry) > maxLine { // not a log line; drop it but keep the position
-				skipping = true
+				skipping, dropped, carry = true, int64(len(carry)), nil
 			}
 			continue
 		}
@@ -187,12 +192,12 @@ func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Read
 		if skipping {
 			i := bytes.IndexByte(block, '\n')
 			e.mu.Lock()
-			cur.Offset += int64(i + 1)
+			cur.Offset += dropped + int64(i+1)
 			s.lose(0, 1, "a line longer than 1 MB")
 			s.Lines++
 			s.Skipped++
 			e.mu.Unlock()
-			block, skipping = block[i+1:], false
+			block, skipping, dropped = block[i+1:], false, 0
 		}
 		// A W3C #Fields line changes the columns of what follows.
 		for {
@@ -211,7 +216,7 @@ func (e *Engine) consume(ctx context.Context, s *Source, cur *Cursor, rd io.Read
 		}
 		send(block)
 	}
-	if final && len(carry) > 0 && ctx.Err() == nil {
+	if final && len(carry) > 0 && !skipping && ctx.Err() == nil {
 		send(carry)
 	}
 	close(sem)
@@ -290,6 +295,28 @@ func (e *Engine) apply(s *Source, cur *Cursor, j *job, p parsed, live bool) {
 	cur.Fields = j.fields
 }
 
+// MaxImport is how much one log file may hold once it is unpacked. A small
+// file can be made to unpack to almost any size.
+var MaxImport int64 = 20 << 30
+
+type capped struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *capped) Read(b []byte) (int, error) {
+	if c.left <= 0 {
+		var one [1]byte
+		if n, err := io.ReadFull(c.r, one[:]); n == 0 {
+			return 0, err
+		}
+		return 0, fmt.Errorf("it holds more than %d GB; split it, or raise the limit with -max-import", MaxImport>>30)
+	}
+	n, err := c.r.Read(b[:min(int64(len(b)), c.left)])
+	c.left -= int64(n)
+	return n, err
+}
+
 // decompress looks at the first bytes to see whether rd is compressed.
 func decompress(rd io.Reader) (io.Reader, bool, error) {
 	br := bufio.NewReaderSize(rd, 64<<10)
@@ -297,9 +324,12 @@ func decompress(rd io.Reader) (io.Reader, bool, error) {
 	switch {
 	case len(h) >= 2 && h[0] == 0x1f && h[1] == 0x8b:
 		z, err := gzip.NewReader(br)
-		return z, true, err
+		if err != nil {
+			return nil, true, err
+		}
+		return &capped{z, MaxImport}, true, nil
 	case len(h) >= 3 && string(h[:3]) == "BZh":
-		return bzip2.NewReader(br), true, nil
+		return &capped{bzip2.NewReader(br), MaxImport}, true, nil
 	case len(h) >= 4 && string(h) == "PK\x03\x04":
 		return nil, false, errors.New("zip archives are not supported; extract the log first")
 	}
@@ -367,8 +397,9 @@ func (e *Engine) readFile(ctx context.Context, s *Source, path string, final boo
 
 	e.mu.Lock()
 	cur := s.cursorFor(path, head)
-	if cur != nil && !packed && cur.Offset > st.Size() { // truncated in place
-		cur.Offset, cur.Fields = 0, ""
+	if cur != nil && !packed && cur.Offset > st.Size() { // its end was cut off
+		s.logTrouble("cut", path, fmt.Sprintf("%s lost its end: %s had been read, and now it holds %s. The requests are still stored here.", path, size(cur.Offset), size(st.Size())))
+		cur.Offset = st.Size()
 	}
 	var rotated *Cursor
 	if cur == nil {
@@ -390,8 +421,10 @@ func (e *Engine) readFile(ctx context.Context, s *Source, path string, final boo
 	off := cur.Offset
 	e.mu.Unlock()
 
-	if rotated != nil {
-		e.drain(ctx, s, rotated)
+	if rotated != nil && !e.drain(ctx, s, rotated) && rotated.Offset > 0 && ctx.Err() == nil {
+		e.mu.Lock()
+		s.logTrouble("replaced", path, fmt.Sprintf("%s was emptied or replaced, and its earlier content is in no other file next to it. Entries written just before that may be missing here.", path))
+		e.mu.Unlock()
 	}
 	if packed {
 		rd = io.MultiReader(bytes.NewReader(head), rd)
@@ -414,12 +447,13 @@ func (e *Engine) readFile(ctx context.Context, s *Source, path string, final boo
 }
 
 // drain reads the last lines of a file that was renamed by log rotation.
-func (e *Engine) drain(ctx context.Context, s *Source, c *Cursor) {
+// It says whether that file was found.
+func (e *Engine) drain(ctx context.Context, s *Source, c *Cursor) bool {
 	dir, base := filepath.Split(c.Path)
 	stem, _, _ := strings.Cut(base, ".")
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return false
 	}
 	for _, x := range ents {
 		p := filepath.Join(dir, x.Name())
@@ -429,8 +463,9 @@ func (e *Engine) drain(ctx context.Context, s *Source, c *Cursor) {
 		if err := e.readFile(ctx, s, p, true); err != nil && ctx.Err() == nil {
 			e.Warn(fmt.Sprintf("%s: %v", p, err))
 		}
-		return
+		return true
 	}
+	return false
 }
 
 func (e *Engine) follow(s *Source) {
@@ -530,6 +565,7 @@ func (e *Engine) tail(ctx context.Context, s *Source, paths []string) {
 		}
 		e.mu.Lock()
 		s.files, s.problem = len(files), problem
+		s.watchReading(problem, strings.Join(paths, ", "))
 		if first {
 			s.busy--
 		}
@@ -595,9 +631,12 @@ func (e *Engine) importOne(ctx context.Context, s *Source, name string, open fun
 		return false, err
 	}
 	defer f.Close()
-	rd, _, err := decompress(f)
+	rd, packed, err := decompress(f)
 	if err != nil {
 		return false, err
+	}
+	if !packed {
+		rd = &capped{rd, MaxImport}
 	}
 	head := make([]byte, headMax)
 	n, _ := io.ReadFull(rd, head)

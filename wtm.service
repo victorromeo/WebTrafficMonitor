@@ -3,6 +3,7 @@ Description=Web Traffic Monitor
 After=local-fs.target
 
 [Service]
+# The dashboard opens with a link. To see it: sudo wtm link --data /var/lib/wtm
 ExecStart=/usr/local/bin/wtm --data /var/lib/wtm --follow "/var/log/nginx/access.log*" --name "My site"
 DynamicUser=yes
 SupplementaryGroups=adm

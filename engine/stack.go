@@ -2,6 +2,7 @@ package engine
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -18,6 +19,7 @@ type Stack struct {
 	Techs   map[string]*TechUse
 	Files   map[string]*FileUse
 	same    sameSizes
+	told    func(at int64, page, detail, severity string)
 }
 
 // sameSizes finds the page a site sends for addresses that do not exist, if
@@ -56,7 +58,10 @@ type TechUse struct {
 }
 
 // FileUse counts who is served a file that is on the sensitive list.
-type FileUse struct{ Clients []uint32 }
+type FileUse struct {
+	Drift
+	Told bool
+}
 
 const (
 	stackReady   = 500 // requests before a site's technology is judged
@@ -64,7 +69,7 @@ const (
 	techClients  = 5
 	techRequests = 10
 	techForget   = 30 * 24 * hourMS // a technology not served this long has been replaced
-	fileClients  = 25
+	fileNets     = 25
 )
 
 func (u *TechUse) used(now int64) bool {
@@ -153,8 +158,12 @@ func (st *Stack) check(r *parse.Record, known []string) string {
 		}
 		if served && !fall && !hostile {
 			u.Served++
+			was := u.used(r.Time)
 			u.Last = max(u.Last, r.Time)
-			u.Clients = note(u.Clients, client, techClients)
+			u.Clients = note(u.Clients, crowd(r.IP), techClients)
+			if !was && u.Foreign > 0 && u.used(r.Time) && !named(known, k) && st.told != nil {
+				st.told(r.Time, "", fmt.Sprintf("Pages made with %s are now part of this site: %d networks were served them. Earlier requests for them were marked as not fitting.", parse.TechName(k), techClients), "warning")
+			}
 		}
 		if named(known, k) || u.used(r.Time) || fall && isIndex(r.Path) {
 			continue
@@ -181,7 +190,7 @@ func (st *Stack) habitual(r *parse.Record) bool {
 	}
 	k := pageKey(r.Path)
 	f := st.Files[k]
-	if f != nil && len(f.Clients) >= fileClients {
+	if f != nil && f.Told {
 		return true
 	}
 	if r.Status >= 200 && r.Status < 300 && r.Threat&(parse.Attack&^parse.Probe) == 0 && !st.fallback(r) {
@@ -195,7 +204,12 @@ func (st *Stack) habitual(r *parse.Record) bool {
 			f = &FileUse{}
 			st.Files[strings.Clone(k)] = f
 		}
-		f.Clients = note(f.Clients, uint32(hash64(r.IP)), fileClients)
+		if f.add(r.IP, r.Time, fileNets, adminTime) {
+			f.Told = true
+			if st.told != nil {
+				st.told(r.Time, k, fmt.Sprintf("%s is on the list of sensitive pages, but visitors from %d networks were served it over three days. Requests for it no longer count as probing.", k, fileNets), "warning")
+			}
+		}
 	}
 	return false
 }

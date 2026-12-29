@@ -38,3 +38,6 @@ func isLogin(path string) bool {
 	}
 	return false
 }
+
+// IsLoginPath says whether a path is a sign-in page.
+func IsLoginPath(path string) bool { return isLogin(normalise(path)) }

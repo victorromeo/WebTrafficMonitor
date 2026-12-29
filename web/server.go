@@ -5,8 +5,6 @@ package web
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"embed"
 	"encoding/csv"
 	"encoding/json"
@@ -20,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"webtrafficmonitor/engine"
@@ -33,19 +32,32 @@ var assets embed.FS
 // Options configure the dashboard.
 type Options struct {
 	Password string // required for any address other than this machine
-	Hook     bool   // whether an alert command is set
+	Viewer   string // a second password, which can look but not change
+	Key      string // stands in for a password on this machine; both empty: open to all its users
+	Once     string // a key that works once, for the browser opened at the start
+	Secret   string // protects the cookie; random if empty
+	TLS      bool
+	Folders  []string // the only folders the dashboard may read from; nil: any
+	Hook     bool     // whether an alert command is set
 	Demo     bool
 	Version  string
 }
 
 type server struct {
-	e *engine.Engine
-	o Options
+	e      *engine.Engine
+	o      Options
+	tries  limiter
+	start  time.Time
+	onceMu sync.Mutex
 }
 
 // Handler returns the dashboard and its API.
 func Handler(e *engine.Engine, o Options) http.Handler {
-	s := &server{e, o}
+	s := &server{e: e, o: o, start: time.Now()}
+	s.tries.now = time.Now
+	if s.o.Secret == "" {
+		s.o.Secret = RandomKey()
+	}
 	ui, _ := fs.Sub(assets, "ui")
 	m := http.NewServeMux()
 	m.Handle("GET /", http.FileServerFS(ui))
@@ -67,28 +79,19 @@ func Handler(e *engine.Engine, o Options) http.Handler {
 	m.HandleFunc("GET /api/lists", s.lists)
 	m.HandleFunc("POST /api/lists", s.lists)
 	m.HandleFunc("POST /api/lists/file", s.listFile)
+	m.HandleFunc("POST /api/silence", s.silence)
 	return s.guard(m)
 }
 
 // guard keeps other web sites and other machines away from the API.
 func (s *server) guard(next http.Handler) http.Handler {
-	want := sha256.Sum256([]byte(s.o.Password))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Cache-Control", "no-store")
-		if s.o.Password != "" {
-			_, p, _ := r.BasicAuth()
-			got := sha256.Sum256([]byte(p))
-			if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-				time.Sleep(300 * time.Millisecond)
-				h.Set("WWW-Authenticate", `Basic realm="Web Traffic Monitor", charset="UTF-8"`)
-				http.Error(w, "password required", http.StatusUnauthorized)
-				return
-			}
-		} else {
+		if s.o.Password == "" {
 			// Without a password only names for this machine are accepted, which
 			// also stops a web site from reaching us through DNS rebinding.
 			host := r.Host
@@ -101,14 +104,29 @@ func (s *server) guard(next http.Handler) http.Handler {
 				return
 			}
 		}
+		role := s.enter(w, r)
+		if role == nobody {
+			return
+		}
 		// Browsers do not let another site send this header.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-WTM") != "1" {
 			http.Error(w, "missing X-WTM header", http.StatusForbidden)
 			return
 		}
+		if role == viewer {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				io.WriteString(w, `{"error":"You signed in with the password for viewing only, so nothing can be changed."}`)
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), viewing{}, true))
+		}
 		next.ServeHTTP(w, r)
 	})
 }
+
+type viewing struct{} // marks the requests of a viewer
 
 func reply(w http.ResponseWriter, v any, err error) {
 	w.Header().Set("Content-Type", "application/json")
@@ -164,14 +182,15 @@ type stateReply struct {
 	Live    bool   `json:"live"`
 	Demo    bool   `json:"demo"`
 	Version string `json:"version"`
+	Viewing bool   `json:"viewing"` // nothing can be changed
 }
 
-func (s *server) getState() stateReply {
+func (s *server) getState(r *http.Request) stateReply {
 	f, t, l := s.e.DataRange("")
-	return stateReply{s.e.State(), f, t, l, s.o.Demo, s.o.Version}
+	return stateReply{s.e.State(), f, t, l, s.o.Demo, s.o.Version, r.Context().Value(viewing{}) != nil}
 }
 
-func (s *server) state(w http.ResponseWriter, _ *http.Request) { reply(w, s.getState(), nil) }
+func (s *server) state(w http.ResponseWriter, r *http.Request) { reply(w, s.getState(r), nil) }
 
 func (s *server) summary(w http.ResponseWriter, r *http.Request) {
 	f, t := s.span(r)
@@ -204,6 +223,12 @@ func (s *server) configs(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch q.Action {
 	case "watch", "unwatch":
+		if q.Action == "watch" {
+			err = s.allowed(q.Path)
+		}
+		if err != nil {
+			break
+		}
 		if q.App {
 			err = s.e.WatchApp(q.Path, q.Action == "watch")
 		} else {
@@ -330,7 +355,7 @@ func (s *server) stream(w http.ResponseWriter, r *http.Request) {
 		for i, x := range l {
 			rows[i] = row{x.Time, x.IP, s.e.CountryOf(x.IP), x.Method, x.Path, x.Status, x.Level}
 		}
-		b, _ := json.Marshal(map[string]any{"state": s.getState(), "pulse": p, "requests": rows})
+		b, _ := json.Marshal(map[string]any{"state": s.getState(r), "pulse": p, "requests": rows})
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
 			return
 		}
@@ -360,10 +385,10 @@ func (s *server) settings(w http.ResponseWriter, r *http.Request) {
 	x.Rules, x.Stack, x.Tuning, x.LoginPages = nil, nil, nil, nil // lists are replaced, not merged
 	kept := x                                                     // some lists are changed on a page of their own
 	// Decoding writes into the slices it is given, and these are the live ones.
-	x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs = nil, nil, nil, nil, nil
+	x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs, x.Silences = nil, nil, nil, nil, nil, nil
 	x.Dismissed = slices.Clone(x.Dismissed)
 	if body(w, r, &x) {
-		x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs = kept.ConfigPaths, kept.AppPaths, kept.OwnPrograms, kept.Blacklist, kept.TrustedIPs
+		x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs, x.Silences = kept.ConfigPaths, kept.AppPaths, kept.OwnPrograms, kept.Blacklist, kept.TrustedIPs, kept.Silences
 		err := s.e.SetSettings(x)
 		reply(w, s.e.Settings(), err)
 	}
@@ -390,7 +415,7 @@ func (s *server) sources(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("enter the path of a log file")
 		} else if !filepath.IsAbs(q.Path) {
 			err = errors.New("enter the full path, starting from the root or drive")
-		} else {
+		} else if err = s.allowed(q.Path); err == nil {
 			_, err = s.e.AddSource(q.Name, []string{q.Path}, parse.Options{Format: q.Format, Forwarded: q.Forwarded, Proxies: proxies})
 		}
 	case "unfollow":
@@ -427,6 +452,19 @@ func (s *server) imports(w http.ResponseWriter, r *http.Request) {
 		err = fmt.Errorf("no requests could be read from %s. The format was not recognised; give the log format under More options", filepath.Base(q.Get("file")))
 	}
 	reply(w, res, err)
+}
+
+// silence stops some rules for one address for a number of days, or with
+// days 0 ends that.
+func (s *server) silence(w http.ResponseWriter, r *http.Request) {
+	var q struct {
+		Rules []string
+		IP    string
+		Days  int
+	}
+	if body(w, r, &q) {
+		reply(w, map[string]bool{"ok": true}, s.e.SilenceRule(q.Rules, q.IP, q.Days))
+	}
 }
 
 // choices are the fixed lists the page offers.

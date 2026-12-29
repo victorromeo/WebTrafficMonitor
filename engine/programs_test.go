@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -38,8 +39,11 @@ func TestPrograms(t *testing.T) {
 	if err := e.WatchApp(app, true); err != nil {
 		t.Fatal(err)
 	}
-	last := func() Alert { return e.ConfigAlerts(0, 1<<62)[0] }
-	n := func() int { return len(e.ConfigAlerts(0, 1<<62)) }
+	about := func() []Alert {
+		return slices.DeleteFunc(e.ConfigAlerts(0, 1<<62), func(a Alert) bool { return a.Kind != "assembly" })
+	}
+	last := func() Alert { return about()[0] }
+	n := func() int { return len(about()) }
 	if n() != 1 || last().Title != "2 unsigned assemblies in the application folder" || last().Severity != "info" {
 		t.Fatalf("%+v", e.ConfigAlerts(0, 1<<62))
 	}
@@ -56,26 +60,26 @@ func TestPrograms(t *testing.T) {
 			t.Errorf("%q would hide everything", bad)
 		}
 	}
-	// A new release of one's own file, and a signed file, are not news.
+	// A new release of one's own file, and a signed file, are only noted.
 	put(t, app+"/bin/Shop.Web.dll", unsigned+"v2")
 	put(t, app+"/bin/New.dll", signed)
 	e.ScanConfigs()
-	if n() != 1 || !strings.HasSuffix(events(e), "added New.dll, changed Shop.Web.dll") {
+	if n() != 2 || last().Severity != "info" || last().Title != "2 program files changed" || !strings.HasSuffix(events(e), "added New.dll, changed Shop.Web.dll") {
 		t.Fatalf("%s %+v", events(e), last())
 	}
 	put(t, app+"/uploads/x.dll", unsigned)
 	e.ScanConfigs()
-	if n() != 2 || last().Title != "Unsigned assembly added: x.dll" {
+	if n() != 3 || last().Title != "Unsigned assembly added: x.dll" {
 		t.Fatalf("%+v", last())
 	}
 	put(t, app+"/bin/Json.dll", unsigned)
 	e.ScanConfigs()
-	if n() != 3 || last().Severity != "critical" || !strings.Contains(last().Title, "replaced by an unsigned one") {
+	if n() != 4 || last().Severity != "critical" || !strings.Contains(last().Title, "replaced by an unsigned one") {
 		t.Fatalf("%+v", last())
 	}
 	put(t, app+"/bin/New.dll", altered)
 	e.ScanConfigs()
-	if n() != 4 || last().Severity != "critical" || last().Title != "Assembly altered after it was signed: New.dll" {
+	if n() != 5 || last().Severity != "critical" || last().Title != "Assembly altered after it was signed: New.dll" {
 		t.Fatalf("%+v", last())
 	}
 	// Watching the same folder for configuration keeps the two apart.
@@ -88,7 +92,7 @@ func TestPrograms(t *testing.T) {
 	e.Close()
 	e = open(t, dir, nil)
 	e.ScanConfigs()
-	if f := e.Configs(); len(f.Files) != 1 || f.Files[0].Path != filepath.Join(app, "web.config") || len(f.Chain.Breaks) != 0 || n() != 4 {
+	if f := e.Configs(); len(f.Files) != 1 || f.Files[0].Path != filepath.Join(app, "web.config") || len(f.Chain.Breaks) != 0 || n() != 5 {
 		t.Fatalf("%+v", f.Files)
 	}
 }

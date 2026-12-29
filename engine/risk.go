@@ -14,6 +14,7 @@ const (
 	LevelSuspicious  // matched a detection itself, or was part of an attack
 	LevelBlacklisted // its address is on a blacklist
 	LevelWhitelisted // its address is on the whitelist, so it is ignored
+	LevelIgnored     // it matched a detection that the settings switch off or except
 	nLevels
 )
 
@@ -47,7 +48,7 @@ func (e *Engine) suspect(ip string, hour int64, what parse.Threat) {
 	}
 	if l == nil {
 		if len(e.suspects) >= maxSuspects {
-			return
+			e.forgetSuspects()
 		}
 		ip = string([]byte(ip)) // do not keep the whole log line alive
 	} else if len(l) >= maxMarks {
@@ -56,11 +57,34 @@ func (e *Engine) suspect(ip string, hour int64, what parse.Threat) {
 	e.suspects[ip] = append(l, mark{hour, what})
 }
 
+// forgetSuspects makes room by dropping the addresses that have been quiet the
+// longest, about a quarter of them.
+func (e *Engine) forgetSuspects() {
+	last := make(map[string]int64, len(e.suspects))
+	for ip, l := range e.suspects {
+		at := l[0].hour
+		for _, m := range l {
+			at = max(at, m.hour)
+		}
+		last[ip] = at
+	}
+	forgetOldest(last)
+	// Many can share the oldest hour. Keep at least half of all.
+	for ip := range e.suspects {
+		if _, ok := last[ip]; !ok && len(e.suspects) > maxSuspects/2 {
+			delete(e.suspects, ip)
+		}
+	}
+}
+
 func threatBits(s *IPStat) (t parse.Threat) {
 	for i, n := range s.Threat {
 		if n > 0 {
 			t |= parse.ThreatNames[i].T
 		}
+	}
+	if s.Spared > 0 {
+		t |= 1 << parse.Spared
 	}
 	return
 }
@@ -198,10 +222,18 @@ func (r *rater) level(ip string, what parse.Threat, at int64) int {
 			return LevelSuspicious
 		}
 	}
+	if r.ignored(what) {
+		return LevelIgnored
+	}
 	if r.near(p, at) {
 		return LevelPotential
 	}
 	return LevelOK
+}
+
+// ignored says whether something was found that the settings silence.
+func (r *rater) ignored(what parse.Threat) bool {
+	return what>>parse.Spared != 0 || what&flaggable&^r.mask != 0
 }
 
 func (r *rater) near(p *person, at int64) bool {
@@ -235,6 +267,9 @@ func (r *rater) worst(s *IPStat, ip string, from, to int64) int {
 			return LevelSuspicious
 		}
 	}
+	if r.ignored(threatBits(s)) {
+		return LevelIgnored
+	}
 	if len(p.marks) > 0 && (r.near(p, from) || r.near(p, to)) {
 		return LevelPotential
 	}
@@ -252,15 +287,19 @@ func (r *rater) split(row *IPRow, from, to int64, out *[nLevels]uint32) {
 		}
 	}
 	if l == LevelOK || l == LevelPotential {
-		n := uint32(0)
+		n, off := uint32(0), row.Spared
 		for i, t := range parse.ThreatNames {
 			if t.T&r.mask != 0 {
 				n += row.Threat[i]
+			} else if t.T&flaggable != 0 {
+				off += row.Threat[i]
 			}
 		}
 		n = min(n, row.Req)
+		off = min(off, row.Req-n)
 		out[LevelSuspicious] += n
-		out[l] += row.Req - n
+		out[LevelIgnored] += off
+		out[l] += row.Req - n - off
 		return
 	}
 	out[l] += row.Req

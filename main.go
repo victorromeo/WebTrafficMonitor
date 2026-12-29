@@ -30,7 +30,7 @@ import (
 	"webtrafficmonitor/web"
 )
 
-var version = "1.4.0"
+var version = "1.5.0"
 
 const usage = `Web Traffic Monitor: an offline monitor for web server logs.
 
@@ -41,6 +41,7 @@ const usage = `Web Traffic Monitor: an offline monitor for web server logs.
   wtm assemblies FOLDER          list unsigned and altered program files
   wtm countries [FILE]           show or update the country database
   wtm demo                       try it with simulated traffic
+  wtm link                       print the link that opens the dashboard
   wtm version
 
 Run any command with -h for its options.
@@ -68,6 +69,8 @@ func main() {
 		err = assemblies(args)
 	case "countries":
 		err = countries(args)
+	case "link":
+		err = link(args)
 	case "version":
 		fmt.Println("wtm", version)
 	case "help":
@@ -84,6 +87,49 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)
 	}
+}
+
+// link prints the address of the dashboard with its key.
+func link(args []string) error {
+	fl := flag.NewFlagSet("wtm link", flag.ContinueOnError)
+	data := fl.String("data", dataDir(), "data folder of the monitor")
+	listen := fl.String("listen", "127.0.0.1:8686", "address of the dashboard")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(*data, web.KeyName)); err != nil {
+		return fmt.Errorf("no key there; start the monitor first, or name its data folder with -data: %w", err)
+	}
+	key, err := web.AccessKey(*data)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("http://%s/?key=%s\n", *listen, key)
+	return nil
+}
+
+// readPassword reads the first line's worth of a password file.
+func readPassword(file string) (string, error) {
+	if file == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", err
+	}
+	pw := strings.TrimSpace(string(b))
+	if len(pw) < 12 {
+		return "", fmt.Errorf("the password in %s must have at least 12 characters", file)
+	}
+	return pw, nil
+}
+
+func maxImport(gb int64) error {
+	if gb < 1 || gb > 10_000 {
+		return errors.New("-max-import must be between 1 and 10000 GB")
+	}
+	engine.MaxImport = gb << 30
+	return nil
 }
 
 type exitCode int
@@ -235,6 +281,12 @@ func serve(args []string, isDemo bool) error {
 	prox := fl.String("proxies", "", "addresses and ranges of your proxies, separated by commas; implies -behind-proxy")
 	hook := fl.String("on-alert", "", "program to run for each new alert; it gets the alert as JSON on standard input")
 	pwf := fl.String("password-file", "", "file with a password for the dashboard; needed to listen on other addresses than this machine")
+	viewf := fl.String("viewer-password-file", "", "file with a second password, for people who may look but not change anything")
+	noKey := fl.Bool("no-key", false, "let every user and program of this computer open the dashboard, without a key")
+	plain := fl.Bool("allow-http", false, "serve other computers without -tls-cert, for example behind a proxy that adds encryption")
+	var folders list
+	fl.Var(&folders, "allow-folder", "folder the dashboard may read logs and configuration from when other computers can reach it; can be repeated. The folders of -follow, -watch-config and -watch-app are always included")
+	maxGB := fl.Int64("max-import", 20, "largest log file to read, in GB after unpacking")
 	cert := fl.String("tls-cert", "", "certificate file, to serve the dashboard over HTTPS")
 	key := fl.String("tls-key", "", "key file for -tls-cert")
 	open := fl.Bool("open", len(args) == 0 || isDemo, "open the dashboard in a browser")
@@ -248,22 +300,34 @@ func serve(args []string, isDemo bool) error {
 	if fl.NArg() > 0 {
 		return fmt.Errorf("unexpected %q; use -follow for log files", fl.Arg(0))
 	}
-	pw := ""
-	if *pwf != "" {
-		b, err := os.ReadFile(*pwf)
-		if err != nil {
-			return err
-		}
-		if pw = strings.TrimSpace(string(b)); len(pw) < 8 {
-			return fmt.Errorf("the password in %s must have at least 8 characters", *pwf)
-		}
+	if err := maxImport(*maxGB); err != nil {
+		return err
+	}
+	pw, err := readPassword(*pwf)
+	if err != nil {
+		return err
+	}
+	vpw, err := readPassword(*viewf)
+	if err != nil {
+		return err
+	}
+	if vpw != "" && (pw == "" || pw == vpw) {
+		return errors.New("-viewer-password-file needs a -password-file with another password")
+	}
+	if (*cert == "") != (*key == "") {
+		return errors.New("-tls-cert and -tls-key belong together")
 	}
 	host, _, err := net.SplitHostPort(*listen)
 	if err != nil {
 		return fmt.Errorf("-listen: %w", err)
 	}
-	if ip := net.ParseIP(host); pw == "" && host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+	ip := net.ParseIP(host)
+	remote := host != "localhost" && (ip == nil || !ip.IsLoopback())
+	if remote && pw == "" {
 		return errors.New("-listen makes the dashboard reachable from other machines, so it needs -password-file")
+	}
+	if remote && *cert == "" && !*plain {
+		return errors.New("-listen makes the dashboard reachable from other machines, so it needs -tls-cert and -tls-key; without them the password and your traffic travel unencrypted. If something in front of it adds encryption, use -allow-http")
 	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -354,18 +418,52 @@ func serve(args []string, isDemo bool) error {
 			return fmt.Errorf("-watch-app %s: %w", p, err)
 		}
 	}
-	srv := &http.Server{Handler: web.Handler(e, web.Options{Password: pw, Hook: *hook != "", Demo: isDemo, Version: version}), ReadHeaderTimeout: 10 * time.Second,
+	o := web.Options{Password: pw, Viewer: vpw, Hook: *hook != "", Demo: isDemo, Version: version, TLS: *cert != ""}
+	if o.Secret, err = web.AccessKey(*data); err != nil {
+		e.Close()
+		return err
+	}
+	if pw == "" && !*noKey {
+		o.Key, o.Once = o.Secret, web.RandomKey()
+	}
+	if remote {
+		o.Folders = append([]string{}, folders...)
+		for _, p := range slices.Concat(follow, watch, apps) {
+			if a, err := filepath.Abs(p); err == nil {
+				if fi, err := os.Stat(a); err != nil || !fi.IsDir() {
+					a = filepath.Dir(a)
+				}
+				if !strings.ContainsAny(a, "*?[") {
+					o.Folders = append(o.Folders, a)
+				}
+			}
+		}
+	}
+	srv := &http.Server{Handler: web.Handler(e, o), ReadHeaderTimeout: 10 * time.Second,
 		BaseContext: func(net.Listener) context.Context { return ctx }}
 	scheme := "http"
 	if *cert != "" {
 		scheme = "https"
 	}
 	url := scheme + "://" + ln.Addr().String() + "/"
-	fmt.Println("Dashboard:", url)
+	switch {
+	case o.Key == "":
+		fmt.Println("Dashboard:", url)
+	case terminal(os.Stdout):
+		fmt.Println("Dashboard:", url+"?key="+o.Key)
+		fmt.Println("           Keep this link to yourself: whoever has it can open the dashboard.")
+	default: // the output of a service ends up in a log others can read
+		fmt.Println("Dashboard:", url)
+		fmt.Println("           To open it, run: wtm link -data", *data, "-listen", ln.Addr())
+	}
 	fmt.Println("Data:     ", *data)
 	fmt.Println("Press Ctrl+C to stop.")
 	if *open {
-		openBrowser(url)
+		if o.Once != "" {
+			openBrowser(url + "?key=" + o.Once)
+		} else {
+			openBrowser(url)
+		}
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -387,6 +485,11 @@ func serve(args []string, isDemo bool) error {
 	close(alerts)
 	<-delivered
 	return errors.Join(err, cerr)
+}
+
+func terminal(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // deliver writes alerts to a file and hands them to the user's program.
@@ -463,8 +566,12 @@ func analyze(args []string) error {
 	prox := fl.String("proxies", "", "addresses and ranges of your proxies, separated by commas; implies -behind-proxy")
 	sens := fl.String("sensitivity", "medium", "low, medium or high")
 	data := fl.String("data", dataDir(), "folder that may hold a newer country database, the whitelist and blacklists")
+	maxGB := fl.Int64("max-import", 20, "largest log file to read, in GB after unpacking")
 	fail := fl.String("fail-on", "", "exit with status 2 if there are alerts at least this severe: info (risk), warning (issue) or critical")
 	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	if err := maxImport(*maxGB); err != nil {
 		return err
 	}
 	if *fail != "" && engine.SeverityNames[*fail] == "" {
@@ -555,13 +662,13 @@ func report(geoInfo engine.CountryInfo, res engine.ImportResult, s engine.Summar
 		p("Responses   %.0f ms median, %.0f ms 95th percentile", t.P50, t.P95)
 	}
 	p("Suspicious  %d attack requests, %d otherwise unusual", t.Attack, t.Odd)
-	var lv [5]int
+	var lv [6]int
 	for _, x := range s.Points {
 		for i, n := range x.Risk {
 			lv[i] += int(n)
 		}
 	}
-	p("Rating      %d OK, %d potentially suspicious, %d suspicious, %d blacklisted, %d whitelisted", lv[0], lv[1], lv[2], lv[3], lv[4])
+	p("Rating      %d OK, %d potentially suspicious, %d suspicious, %d blacklisted, %d whitelisted, %d ignored", lv[0], lv[1], lv[2], lv[3], lv[4], lv[5])
 	p("\nAlerts (%d)", len(al))
 	for i := len(al) - 1; i >= 0; i-- {
 		a := al[i]

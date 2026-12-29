@@ -205,8 +205,8 @@ func (e *Engine) editList(white bool, entry string, on bool) error {
 	if on && slices.ContainsFunc(other, same) {
 		return fmt.Errorf("%s is on your %s. Remove it there first", addr, name)
 	}
-	if on && white && lo.AsSlice()[0] != hi.AsSlice()[0] {
-		return fmt.Errorf("%s is too large a part of the internet to ignore", addr)
+	if on && white && tooWide(lo, hi) {
+		return fmt.Errorf("%s is too large to ignore. A whitelist entry can be at most a /16, or a /32 for IPv6. Name the servers you mean", addr)
 	}
 	at := slices.IndexFunc(*list, same)
 	*list = slices.DeleteFunc(slices.Clone(*list), same)
@@ -222,6 +222,16 @@ func (e *Engine) editList(white bool, entry string, on bool) error {
 		return fmt.Errorf("%s is not on the list", addr)
 	}
 	return e.SetSettings(s)
+}
+
+// tooWide says whether a range is larger than anyone's own servers need.
+func tooWide(lo, hi netip.Addr) bool {
+	bits := 16
+	if lo.Is6() {
+		bits = 32
+	}
+	p, err := lo.Prefix(bits)
+	return err != nil || !p.Contains(hi)
 }
 
 // ---- the history ----
@@ -265,6 +275,7 @@ func diffNote(was, now []string) string {
 type recorded struct {
 	Seen         bool // whether this data folder has recorded lists before
 	White, Black []string
+	Set          settingsMap `json:",omitempty"` // the other settings
 }
 
 // noteLists adds a record for every list that differs from the history.
@@ -322,10 +333,14 @@ func (e *Engine) noteLists(outside bool) {
 			}
 		}
 	}
+	now := set.others()
+	if r, ok := settingsRecord(rec.Set, now, c.lists[settingsPath], outside, len(c.rep.Breaks) > 0); ok {
+		add = append(add, r)
+	}
 	slices.SortStableFunc(add, func(a, b ConfigRecord) int { return strings.Compare(a.Path, b.Path) })
 	e.record(add)
 	e.mu.Lock()
-	e.recorded = recorded{true, set.TrustedIPs, set.Blacklist}
+	e.recorded = recorded{true, set.TrustedIPs, set.Blacklist, now}
 	e.mu.Unlock()
 }
 
@@ -366,11 +381,15 @@ func (e *Engine) foreign() (add []ConfigRecord) {
 	if err != nil {
 		return nil
 	}
-	var disk struct{ TrustedIPs, Blacklist []string }
-	if json.Unmarshal(b, &disk) != nil {
-		return nil
+	set, disk := e.Settings(), DefaultSettings()
+	ours := set.others()
+	broken := json.Unmarshal(b, &disk) != nil || disk.Validate() != nil
+	if broken {
+		return []ConfigRecord{{Event: "settings-restored", Path: settingsPath, SHA256: ours.hash(), Was: sum256(b), Outside: true, Note: "the file could not be read"}}
 	}
-	set := e.Settings()
+	if theirs := disk.others(); theirs.hash() != ours.hash() {
+		add = append(add, ConfigRecord{Event: "settings-restored", Path: settingsPath, SHA256: ours.hash(), Was: theirs.hash(), Outside: true, Note: ours.diff(theirs)})
+	}
 	for _, x := range []struct {
 		path       string
 		disk, ours []string
@@ -404,6 +423,9 @@ func isList(r *ConfigRecord) bool { return strings.HasPrefix(r.Event, "list") }
 
 // listAlert describes one change to a list.
 func listAlert(r *ConfigRecord) (Alert, bool) {
+	if a, ok := settingsAlert(r); ok {
+		return a, true
+	}
 	if !isList(r) || r.Event == "list" {
 		return Alert{}, false
 	}

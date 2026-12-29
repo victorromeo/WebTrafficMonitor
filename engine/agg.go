@@ -38,13 +38,15 @@ type IPStat struct {
 	OKSize                   int64  // size of the first such answer
 	OKVaries                 bool   // whether later sizes differed
 	Bot                      bool
-	Sample                   string // the first attack request
-	OKSample                 string // the first one answered with 2xx
-	Landed                   uint32 // command or code injections answered with success
-	Verbs                    string // unusual methods it used
-	Asked                    string // technologies it asked for that the site does not use
-	AskedFor                 string // the first such path
-	OddNote                  string // the first unusual query and why
+	Sample                   string       // the first attack request
+	OKSample                 string       // the first one answered with 2xx
+	Landed                   uint32       // command or code injections answered with success
+	Spared                   uint32       // requests with findings on pages the user excepted
+	OKWhat                   parse.Threat // which kinds of attack were answered with 2xx
+	Verbs                    string       // unusual methods it used
+	Asked                    string       // technologies it asked for that the site does not use
+	AskedFor                 string       // the first such path
+	OddNote                  string       // the first unusual query and why
 }
 
 // Attacks is the number of attack category hits.
@@ -75,6 +77,8 @@ func (s *IPStat) merge(o *IPStat) {
 		s.AttackOK += o.AttackOK
 	}
 	s.Landed += o.Landed
+	s.Spared += o.Spared
+	s.OKWhat |= o.OKWhat
 	s.Bot = s.Bot || o.Bot
 	if s.Sample == "" {
 		s.Sample = o.Sample
@@ -344,6 +348,9 @@ func (m *maps) add(r *parse.Record, agent string) {
 			s.OddNote = clip(fullURI(r), 160) + " (" + r.Note + ")"
 		}
 	}
+	if r.Threat>>parse.Spared != 0 && r.Threat&flaggable == 0 {
+		s.Spared++
+	}
 	if r.Threat&parse.Attack != 0 {
 		for i := 0; i < nAttack; i++ {
 			if r.Threat&(1<<i) != 0 {
@@ -360,6 +367,7 @@ func (m *maps) add(r *parse.Record, agent string) {
 				s.OKVaries = true
 			}
 			s.AttackOK++
+			s.OKWhat |= r.Threat & parse.Attack
 			if r.Threat&parse.Landed != 0 {
 				s.Landed++
 			}
@@ -455,7 +463,7 @@ func topKV(m map[string]uint32, n int) []KV {
 }
 
 func ipBadness(s *IPStat) uint32 {
-	return s.Attacks()*3 + s.Threat[oddQuery]*3 + s.Threat[oddVerb]*3 + s.Threat[oddTech]*3 + s.Login*2 + s.N404 + s.E5
+	return s.Attacks()*3 + s.Threat[oddQuery]*3 + s.Threat[oddVerb]*3 + s.Threat[oddTech]*3 + s.Spared + s.Login*2 + s.N404 + s.E5
 }
 
 func (m *maps) topIPs(n int, score func(*IPStat) uint32) []IPRow {
@@ -820,7 +828,7 @@ func (h *Hour) add(r *parse.Record, agent string, how *sealing) {
 	if r.Method != "GET" {
 		m.NonGet++
 	}
-	if r.Change != "" {
+	if r.Change != "" && r.Threat&(parse.Shift|parse.Pair) != 0 {
 		m.noteChange(r)
 	}
 	if r.LatencyUS >= 0 {

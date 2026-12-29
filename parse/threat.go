@@ -3,7 +3,7 @@ package parse
 import "strings"
 
 // Threat is a set of attack categories recognised in one request.
-type Threat uint16
+type Threat uint32
 
 const (
 	SQLi Threat = 1 << iota
@@ -22,6 +22,10 @@ const (
 	Alien  // asks for a technology this site does not use
 	Landed // a command or code injection that the server answered with success
 )
+
+// Spared is how far a finding is moved up when the user excepted the page
+// from its rule: it raises nothing, but it is still on record.
+const Spared = 16
 
 // Attack is the mask of categories that mean hostile intent.
 const Attack = SQLi | XSS | Traversal | RCE | Probe | Tool
@@ -119,44 +123,19 @@ func Classify(r *Record) {
 	}
 	t |= matchHeader(r.Referer)
 	hidden := false
-	if r.Query != "" {
-		if q, found := maskSecrets(r.Query); found {
-			r.Query, hidden = q, true
+	if r.Method == Unreadable {
+		r.Query = MaskText(r.Query)
+	} else if r.Query != "" {
+		if r.Query, hidden = maskSecrets(r.Query); hidden {
 			t |= Secret
 		}
 	}
 	if r.Status == 401 || (r.Method == "POST" || hidden) && isLogin(path) {
 		t |= Login
 	}
+	r.Path = maskPath(r.Path)
+	r.Referer = maskURL(r.Referer)
 	r.Threat = t
-}
-
-var secretKeys = []string{"password", "passwd", "pwd", "pass", "token", "access_token", "auth_token", "id_token", "refresh_token", "api_key", "apikey", "secret", "client_secret", "sessionid", "session_id", "phpsessid", "jsessionid"}
-
-// maskSecrets hides the values of parameters that should never be in a URL,
-// so that they are not copied into the monitor's own storage.
-func maskSecrets(q string) (string, bool) {
-	if len(q) < 5 || !strings.Contains(q, "=") {
-		return q, false
-	}
-	found := false
-	parts := strings.Split(q, "&")
-	for i, p := range parts {
-		k, v, ok := strings.Cut(p, "=")
-		if !ok || len(v) < 4 {
-			continue
-		}
-		for _, s := range secretKeys {
-			if strings.EqualFold(k, s) {
-				parts[i], found = k+"=[hidden]", true
-				break
-			}
-		}
-	}
-	if !found {
-		return q, false
-	}
-	return strings.Join(parts, "&"), true
 }
 
 func hex(c byte) int {

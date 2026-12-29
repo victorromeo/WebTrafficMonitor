@@ -33,6 +33,7 @@ type Advice struct {
 	Apply    map[string]any `json:"apply"` // settings to change, for monitor advice
 	ApplyTo  string         `json:"applyTo"`
 	Sources  []string       `json:"sources"`
+	Pinned   bool           `json:"pinned"` // cannot be dismissed
 }
 
 // Text from logs is written by strangers. Only names that match these may be
@@ -64,6 +65,7 @@ type facts struct {
 	tls              [5]int64
 	oldTLS, plain    int64
 	methods          []string
+	opened           []string // protected pages that began to answer strangers
 }
 
 func (e *Engine) facts(s *Source, from, to int64) *facts {
@@ -78,6 +80,11 @@ func (e *Engine) facts(s *Source, from, to int64) *facts {
 		}
 		if a.Client != "" {
 			blamed[a.Client] = true
+		}
+	}
+	for _, a := range f.alerts {
+		if a.Kind == "security" && slices.Contains(a.Rules, "access") && !slices.Contains(f.opened, a.Path) && !(func() bool { t := e.set.tuning("access"); return t.excepted(a.Path) })() && len(f.opened) < 5 {
+			f.opened = append(f.opened, a.Path)
 		}
 	}
 	var per []uint32
@@ -148,6 +155,19 @@ func (e *Engine) Recommend(id string, hook bool) []Advice {
 	out := []Advice{}
 	idx := map[string]int{}
 	if a, ok := e.countryAdvice(); ok && !slices.Contains(set.Dismissed, a.ID) {
+		out = append(out, a)
+	}
+	for _, a := range guardAdvice(&set, func(rule string) (n int64) {
+		for _, f := range fs {
+			for i, t := range parse.ThreatNames {
+				if t.Key == rule {
+					n += int64(f.threat[i])
+				}
+			}
+		}
+		return
+	}) {
+		a.Snippets, a.Sources = []Snippet{}, []string{}
 		out = append(out, a)
 	}
 	add := func(f *facts, a Advice) {
@@ -223,30 +243,36 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 			Why: fmt.Sprintf("%d of %d lines could not be read, so attacks in them are invisible. For example: %s", f.skipped, t, clip(f.bad, 140)),
 			How: "Copy the log_format (Nginx) or LogFormat (Apache) line from your server configuration and add the log again with it, under Sources."})
 	}
-	// Everything coming through one or two private addresses means a proxy.
-	var top []IPRow
-	if len(f.m.ips) > 0 {
-		top = f.m.topIPs(2, func(s *IPStat) uint32 { return s.Req })
-	}
+	// Most requests coming through private addresses means proxies, however
+	// many there are.
 	var share uint64
 	var proxies []string
-	for _, r := range top {
+	for _, r := range f.m.topIPs(len(f.m.ips), func(s *IPStat) uint32 { return s.Req }) {
+		if uint64(r.Req)*50 < f.req || len(proxies) == 20 {
+			break
+		}
 		if a, err := netip.ParseAddr(r.K); err == nil && (a.IsPrivate() || a.IsLoopback()) {
 			share += uint64(r.Req)
 			proxies = append(proxies, a.String())
 		}
 	}
 	if f.req > 500 && share*100 > f.req*80 {
-		p := proxies[0]
+		lines := func(before, after, sep string) string {
+			var l []string
+			for _, p := range proxies {
+				l = append(l, before+p+after)
+			}
+			return strings.Join(l, sep)
+		}
 		add(f, Advice{ID: "real-ip", Area: "monitor", Priority: "high", Title: "Record the visitor's address, not your proxy's",
-			Why:     fmt.Sprintf("%.0f%% of requests appear to come from %s. That looks like a load balancer or proxy, and it hides who is attacking.", 100*float64(share)/float64(f.req), strings.Join(proxies, " and ")),
+			Why:     fmt.Sprintf("%.0f%% of requests appear to come from %s. That looks like a load balancer or proxy, and it hides who is attacking.", 100*float64(share)/float64(f.req), strings.Join(proxies, ", ")),
 			How:     "Make the web server take the client address from X-Forwarded-For. If your log already ends with that header, you can instead add the log again under Sources with \"Behind a proxy\" ticked and your proxies' addresses filled in.",
 			Caution: "Only list proxies you control. Anyone else could fake the header.",
 			Snippets: []Snippet{
-				{"Nginx", "http { } or server { } block", fmt.Sprintf("set_real_ip_from %s;\nreal_ip_header X-Forwarded-For;\nreal_ip_recursive on;", p)},
-				{"Apache", "main config, with mod_remoteip enabled; use %a instead of %h in LogFormat", fmt.Sprintf("RemoteIPHeader X-Forwarded-For\nRemoteIPInternalProxy %s", p)},
-				{"Caddy", "global options block", fmt.Sprintf("servers {\n    trusted_proxies static %s\n}", p)},
-				{"Traefik", "static configuration", fmt.Sprintf("entryPoints:\n  websecure:\n    forwardedHeaders:\n      trustedIPs:\n        - \"%s\"", p)},
+				{"Nginx", "http { } or server { } block", lines("set_real_ip_from ", ";", "\n") + "\nreal_ip_header X-Forwarded-For;\nreal_ip_recursive on;"},
+				{"Apache", "main config, with mod_remoteip enabled; use %a instead of %h in LogFormat", "RemoteIPHeader X-Forwarded-For\nRemoteIPInternalProxy " + strings.Join(proxies, " ")},
+				{"Caddy", "global options block", "servers {\n    trusted_proxies static " + strings.Join(proxies, " ") + "\n}"},
+				{"Traefik", "static configuration", "entryPoints:\n  websecure:\n    forwardedHeaders:\n      trustedIPs:\n" + lines("        - \"", "\"", "\n")},
 			}})
 	}
 	if t := f.lines - f.skipped; f.behind && f.unproxied*20 > t {
@@ -277,28 +303,34 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 		}
 	}
 	var floods, spikes uint32
+	from := map[string]uint32{}
 	for _, a := range f.alerts {
 		if a.Kind == "client" && a.signals["Request flood"] > 0 && len(a.signals) == 1 && a.Severity != "critical" {
 			floods++
+			from[a.Client]++
 		}
 		if a.Kind == "spike" || a.Kind == "errors" || a.Kind == "slow" {
 			spikes++
 		}
 	}
+	// Making the monitor less watchful is never one click away: a flood of
+	// false alarms can be somebody's doing.
 	days := max(float64(min(f.minutes, 7*day))/day, 1)
 	if float64(floods)/days >= 5 {
-		want := roundUp(float64(set.FloodPerMin) * 2)
-		add(f, Advice{ID: fmt.Sprintf("flood-%d", want), Area: "monitor", Priority: "medium", Title: fmt.Sprintf("Raise the flood limit to %d requests a minute", want),
-			Why:   fmt.Sprintf("%d flood alerts were about clients that did nothing else suspicious. Too many false alarms hide real ones.", floods),
-			How:   "This changes the monitor's own setting. If you know these clients, add them to the whitelist instead.",
-			Apply: map[string]any{"floodPerMin": want}, ApplyTo: "Flood limit"})
+		var who []string
+		for _, kv := range topKV(from, 5) {
+			who = append(who, fmt.Sprintf("%s (%d)", kv.K, kv.N))
+		}
+		add(f, Advice{ID: "floods", Area: "monitor", Priority: "medium", Title: "Look into the addresses behind many flood alerts",
+			Why:     fmt.Sprintf("%d flood alerts were about clients that did nothing else suspicious. Most came from %s.", floods, strings.Join(who, ", ")),
+			How:     "If you know an address, open one of its alerts and silence the rule for it, for a number of days. If you know none of them, rate-limit them in the web server.",
+			Caution: "You can raise the limit under Settings, Detection rules, but then you will not hear about other floods below it either."})
 	}
 	if float64(spikes)/days >= 12 && set.Sensitivity != "low" {
-		want := map[string]string{"high": "medium", "medium": "low"}[set.Sensitivity]
-		add(f, Advice{ID: "sensitivity-" + want, Area: "monitor", Priority: "medium", Title: "Reduce sensitivity to " + want,
-			Why:   fmt.Sprintf("there were about %.0f spike alerts a day. This traffic is naturally uneven.", float64(spikes)/days),
-			How:   "This changes the monitor's own setting and re-examines the history with it.",
-			Apply: map[string]any{"sensitivity": want}, ApplyTo: "Sensitivity"})
+		add(f, Advice{ID: "spikes", Area: "monitor", Priority: "medium", Title: "Find out why there are so many spikes",
+			Why:     fmt.Sprintf("there were about %.0f spike alerts a day. Either this traffic is naturally uneven, or somebody keeps causing them.", float64(spikes)/days),
+			How:     "Look at who and what is behind them first. If they are ordinary, choose a lower sensitivity for that one rule under Settings, Detection rules.",
+			Caution: "A lower sensitivity also hides real attacks of the same size."})
 	}
 	// Patient password guessing that never reaches the 5 minute limit.
 	flagged := map[string]bool{}
@@ -343,15 +375,67 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 	}
 	for _, a := range f.alerts {
 		ip, err := netip.ParseAddr(a.Client)
-		if err == nil && (ip.IsPrivate() || ip.IsLoopback()) && !slices.Contains(proxies, a.Client) {
-			add(f, Advice{ID: "trust-" + ip.String(), Area: "monitor", Priority: "low", Title: "Whitelist " + ip.String() + ", if it is yours",
-				Why:     "this address is inside your own network and raised \"" + a.Title + "\". It may be your own scanner, monitoring or backup.",
-				How:     "Requests from whitelisted servers stay visible in the log but raise no alerts.",
-				Caution: "Find out what it is first. A hacked machine inside your network looks the same.",
-				Apply:   map[string]any{"addTrusted": ip.String()}, ApplyTo: "Lists"})
-			break
+		if err != nil || !ip.IsPrivate() && !ip.IsLoopback() || a.Kind != "client" {
+			continue
+		}
+		// An address that much of the traffic comes through is a proxy, and
+		// silencing it would silence everyone behind it.
+		if x := f.m.ips[a.Client]; x == nil || uint64(x.Req)*50 >= f.req {
+			continue
+		}
+		rules := slices.DeleteFunc(slices.Clone(a.Rules), func(r string) bool { return set.silenced(r, a.Client, time.Now().UnixMilli()) })
+		if len(rules) == 0 {
+			continue
+		}
+		add(f, Advice{ID: "silence-" + ip.String() + "-" + strings.Join(rules, "-"), Area: "monitor", Priority: "low", Title: "Silence this kind of alert for " + ip.String() + ", if it is yours",
+			Why:     "this address is inside your own network and raised \"" + a.Title + "\". It may be your own scanner, monitoring or backup.",
+			How:     "For 30 days, only the rules behind that alert stay silent for this address. Anything else it does is still reported.",
+			Caution: "Find out what it is first. A hacked machine inside your network looks the same.",
+			Apply:   map[string]any{"silence": Silence{Rule: strings.Join(rules, " "), IP: ip.String()}}, ApplyTo: "Lists"})
+		break
+	}
+	for _, x := range f.opened {
+		add(f, Advice{ID: "public-" + fmt.Sprintf("%08x", uint32(hash64(x))), Area: "monitor", Priority: "high", Title: "Confirm whether " + clip(x, 80) + " may be opened by anyone",
+			Why:     "this page used to refuse strangers and has started to answer them. The monitor keeps reporting that until you say it is intended.",
+			How:     "If you made the page public on purpose, apply this: the rule \"Protected page opened without sign-in\" then leaves it out.",
+			Caution: "Open the page in a private browser window first and look at what it shows.",
+			Apply:   map[string]any{"public": x}, ApplyTo: "Detection rules"})
+	}
+}
+
+// guardAdvice reminds the user of choices that keep attacks from being
+// reported. It cannot be dismissed, only acted upon.
+func guardAdvice(set *Settings, seen func(rule string) int64) []Advice {
+	var out []Advice
+	var names, ids []string
+	missed := int64(0)
+	for _, r := range Catalog {
+		if t := set.tuning(r.ID); (t.Off || r.ID == "drop" && !set.DropAlerts) && (r.Group == "Attacks" || r.Group == "Security of the site" || r.Group == "Files on the server" || r.ID == "drop" || r.ID == "log") {
+			names, ids = append(names, r.Name), append(ids, r.ID)
+			missed += seen(r.ID)
 		}
 	}
+	if len(ids) > 0 {
+		why := "these rules raise no alerts at the moment: " + strings.Join(names, ", ") + "."
+		if missed > 0 {
+			why += fmt.Sprintf(" In the last 7 days, %d requests matched them. They are marked as ignored under Requests.", missed)
+		}
+		out = append(out, Advice{ID: "rules-off", Area: "monitor", Priority: "high", Pinned: true, Title: "Detection rules are switched off", Why: why,
+			How:   "This switches them on again. To stay silent about less, leave out single pages, or silence a rule for one address.",
+			Apply: map[string]any{"rulesOn": ids}, ApplyTo: "Detection rules"})
+	}
+	var wide []string
+	for _, x := range set.TrustedIPs {
+		if lo, hi, ok := parseSpan(entryAddr(x)); ok && tooWide(lo, hi) {
+			wide = append(wide, entryAddr(x))
+		}
+	}
+	if len(wide) > 0 {
+		out = append(out, Advice{ID: "wide-whitelist", Area: "monitor", Priority: "high", Pinned: true, Title: "The whitelist ignores a very large range",
+			Why: "nothing that comes from " + strings.Join(wide, ", ") + " raises an alert.",
+			How: "Under Lists, replace it by the addresses of the servers you mean."})
+	}
+	return out
 }
 
 func span(min int64) string {
@@ -712,7 +796,7 @@ func (e *Engine) ApplyAdvice(id string, hook bool) error {
 			continue
 		}
 		s := e.Settings()
-		s.Rules, s.TrustedIPs = slices.Clone(s.Rules), slices.Clone(s.TrustedIPs)
+		s.Rules = slices.Clone(s.Rules)
 		for k, v := range a.Apply {
 			switch k {
 			case "floodPerMin":
@@ -725,13 +809,52 @@ func (e *Engine) ApplyAdvice(id string, hook bool) error {
 				s.Sensitivity = v.(string)
 			case "addRule":
 				s.Rules = append(s.Rules, v.(Rule))
-			case "addTrusted":
-				s.TrustedIPs = append(s.TrustedIPs, v.(string)+" # from a recommendation")
+			case "silence":
+				x := v.(Silence)
+				return e.SilenceRule(strings.Fields(x.Rule), x.IP, 30)
+			case "public":
+				t := s.Tuning["access"]
+				t.Except = append(slices.Clone(t.Except), patternFor(v.(string)))
+				s.Tuning = maps0(s.Tuning)
+				s.Tuning["access"] = t
+			case "rulesOn":
+				s.Tuning = maps0(s.Tuning)
+				for _, id := range v.([]string) {
+					if id == "drop" {
+						s.DropAlerts = true
+					}
+					t := s.Tuning[id]
+					t.Off = false
+					s.Tuning[id] = t
+				}
 			}
 		}
 		return e.SetSettings(s)
 	}
 	return fmt.Errorf("this recommendation no longer applies")
+}
+
+func maps0(m map[string]Tuning) map[string]Tuning {
+	out := make(map[string]Tuning, len(m)+1)
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// patternFor turns a page as the monitor groups them, such as /item/#, into
+// a pattern. Characters with a meaning in patterns stand for themselves.
+func patternFor(page string) string {
+	r := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[")
+	seg := strings.Split(page, "/")
+	for i, x := range seg {
+		if x == "#" {
+			seg[i] = "*"
+		} else {
+			seg[i] = r.Replace(x)
+		}
+	}
+	return strings.Join(seg, "/")
 }
 
 // DataRange returns the times covered by a source, or by all of them.
@@ -746,6 +869,9 @@ func (e *Engine) DataRange(id string) (from, to int64, live bool) {
 			from = s.oldest
 		}
 		to = max(to, s.newest)
+		if n := len(s.Events); n > 0 { // a problem with a log comes after its last request
+			to = max(to, s.Events[n-1].Time)
+		}
 		if len(s.Paths) > 0 && time.Now().UnixMilli()-s.newest < 6*hourMS {
 			live = true
 		}
