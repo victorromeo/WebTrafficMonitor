@@ -90,6 +90,7 @@ const SHAPES = {
   info: ['M8 .8 15.200 8 8 15.200.8 8z', 'var(--accent-ink)', 'M8 7v4.500M8 4.500v.8', 'var(--surface)'],
   ok: ['M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1z', 'var(--good)', 'M4.800 8.300 7 10.500 11.300 5.800', '#fff'],
   shield: ['M8 .9 14 3v4.500c0 3.700-2.500 6.300-6 7.600-3.500-1.300-6-3.900-6-7.600V3z', 'var(--good)', 'M5 7.900 7.200 10.100 11.200 5.600', '#fff'],
+  off: ['M8 1a7 7 0 1 1 0 14A7 7 0 0 1 8 1z', 'var(--ink2)', 'M4.500 11.500 11.500 4.500', 'var(--surface)'],
   hollow: ['M8 2.200 14.200 13.700H1.800z', 'none', 'M8 6.200v3.600M8 11.400v.6', 'var(--orange-ink)'],
 };
 function icon(k) {
@@ -97,7 +98,7 @@ function icon(k) {
   return h('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' }, h('path', { d, fill, stroke: k === 'hollow' ? 'var(--orange)' : null, 'stroke-width': k === 'hollow' ? 1.6 : null }), h('path', { d: mark, stroke: ink, 'stroke-width': 1.8, fill: 'none' }));
 }
 function sev(s, label) { return h('span', { class: 'sev' }, icon(s), label ?? SEV[s][0]); }
-const LEVELS = [['ok', 'OK', 'ok'], ['potential', 'Potentially suspicious', 'hollow'], ['suspicious', 'Suspicious', 'warning'], ['blacklisted', 'Blacklisted', 'critical'], ['whitelisted', 'Whitelisted', 'shield']];
+const LEVELS = [['ok', 'OK', 'ok'], ['potential', 'Potentially suspicious', 'hollow'], ['suspicious', 'Suspicious', 'warning'], ['blacklisted', 'Blacklisted', 'critical'], ['whitelisted', 'Whitelisted', 'shield'], ['ignored', 'Ignored by your settings', 'off']];
 function level(l, short) { return h('span', { class: 'sev lv', title: LEVELS[l][1] }, icon(LEVELS[l][2]), short ? h('span', { class: 'vh' }, LEVELS[l][1]) : LEVELS[l][1]); }
 function tip(ev, title, rows) {
   const t = $('#tip');
@@ -123,7 +124,7 @@ const METRICS = {
 const CLASSES = [[2, '2xx served'], [3, '3xx redirected or cached'], [4, '4xx refused or missing'], [5, '5xx server error'], [0, 'Other']];
 const RISKS = LEVELS.map(([, n], i) => [i, n]);
 let hideOK = false; // in the safety chart, to see the rest
-const partsOf = k => k === 'safety' ? { list: hideOK ? RISKS.slice(1, 4) : RISKS, get: p => p.risk, cls: 'l' } : { list: CLASSES, get: p => p.class, cls: 'f' };
+const partsOf = k => k === 'safety' ? { list: hideOK ? RISKS.filter(([i]) => i && i !== 4) : RISKS, get: p => p.risk, cls: 'l' } : { list: CLASSES, get: p => p.class, cls: 'f' };
 function nice(max, isBytes) {
   if (max <= 0) return [0, 1];
   const raw = max / 4, e = 10 ** Math.floor(Math.log10(raw)), f = raw / e, st = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 && e >= 10 ? 2.5 : f <= 5 ? 5 : 10) * e;
@@ -332,7 +333,9 @@ function paintLive(m, again) {
 }
 
 // ---- alerts ----
+const ONCE = ['config', 'assembly', 'list', 'log', 'habit']; // moments, not periods
 function alertItem(a, focus) {
+  if (a.kind === 'habit') a = { ...a, last: a.start };
   const q = { from: a.start - 6e4, to: a.last + 12e4, source: a.source };
   if (a.client && !a.client.includes(' ')) q.ip = a.client; else if (a.path) q.path = a.path;
   if (a.metric === 'error5_pct') q.status = '5xx';
@@ -344,18 +347,21 @@ function alertItem(a, focus) {
   if (a.kind === 'technology') q.threat = 'technology';
   if (a.kind === 'security' && a.title.startsWith('Connection')) q.threat = 'security';
   const el = h('article', { class: 'alert e-' + a.severity + (a.acked ? ' done' : ''), id: 'a-' + a.id }, h('div', {}, sev(a.severity), a.open && h('div', {}, h('span', { class: 'tag bad' }, 'Ongoing'))),
-    h('div', {}, h('h3', {}, a.title), h('div', { class: 'sub small' }, ['config', 'assembly', 'list'].includes(a.kind) ? fFull.format(a.start) : `${fFull.format(a.start)}, ${a.open ? 'for ' : 'lasted '}${dur(a)}`, S.sources.length > 1 ? `, ${a.sourceName}` : ''), h('p', {}, a.detail), a.places && h('p', {}, h('b', {}, 'Where: '), a.places.map(x => x.address + ' is in ' + x.country).join(', '), '.'), a.evidence.length > 0 && h('ul', {}, a.evidence.map(x => h('li', {}, x))), a.advice && h('p', {}, h('b', {}, 'What to do: '), a.advice)),
-    h('div', { class: 'acts' }, ['config', 'assembly', 'list'].includes(a.kind) && h('button', { onclick: () => go(a.kind === 'list' ? 'lists' : 'configs') }, 'See history'), !['drop', 'config', 'assembly', 'list'].includes(a.kind) && h('button', { onclick: () => go('requests', { range: null, ...q }) }, 'See requests'), h('button', { onclick: () => go('overview', { from: a.start - 30 * 6e4, to: a.last + 30 * 6e4, range: null }) }, 'See traffic'),
-      a.client && !/[ /]/.test(a.client) && a.kind !== 'blacklist' && h('button', { onclick: e => act(() => enlist('black', a.client, a.title), e.target) }, 'Blacklist'),
-      a.client && !a.client.includes(' ') && a.kind !== 'blacklist' && sure('Whitelist', 'Ignore this source from now on?', () => enlist('white', a.client, 'was: ' + a.title)),
+    h('div', {}, h('h3', {}, a.title), h('div', { class: 'sub small' }, ONCE.includes(a.kind) ? fFull.format(a.start) : `${fFull.format(a.start)}, ${a.open ? 'for ' : 'lasted '}${dur(a)}`, S.sources.length > 1 ? `, ${a.sourceName}` : ''), h('p', {}, a.detail), a.places && h('p', {}, h('b', {}, 'Where: '), a.places.map(x => x.address + ' is in ' + x.country).join(', '), '.'), a.evidence.length > 0 && h('ul', {}, a.evidence.map(x => h('li', {}, x))), a.advice && h('p', {}, h('b', {}, 'What to do: '), a.advice)),
+    h('div', { class: 'acts' }, ['config', 'assembly', 'list'].includes(a.kind) && h('button', { onclick: () => go(a.kind === 'list' && !/^(Settings|Dashboard)/.test(a.sourceName) ? 'lists' : 'configs') }, 'See history'), a.kind === 'log' && h('button', { onclick: () => go('sources') }, 'See sources'), !['drop', 'config', 'assembly', 'list', 'log'].includes(a.kind) && h('button', { onclick: () => go('requests', { range: null, ...q }) }, 'See requests'), h('button', { onclick: () => go('overview', { from: a.start - 30 * 6e4, to: a.last + 30 * 6e4, range: null }) }, 'See traffic'),
+      a.client && !/[ /]/.test(a.client) && a.kind !== 'blacklist' && h('button', { class: 'edit', onclick: e => act(() => enlist('black', a.client, a.title), e.target) }, 'Blacklist'),
+      quietable(a) && h('select', { class: 'edit', 'aria-label': 'Silence this for ' + a.client, onchange: e => act(async () => { const days = Number(e.target.value); if (!days) return; await api('silence', { rules: a.rules, ip: a.client, days }); toast(`No more alerts of this kind about ${a.client} for ${days === 1 ? '1 day' : days + ' days'}. Anything else it does is still reported. You can end this under Lists.`); await refresh(); }, e.target) }, h('option', { value: '' }, 'Silence this for…'), [1, 7, 30, 90].map(d => h('option', { value: d }, d === 1 ? '1 day' : d + ' days'))),
+      a.client && !a.client.includes(' ') && a.kind !== 'blacklist' && sure('Whitelist', 'Ignore everything it does, for ever?', () => enlist('white', a.client, 'was: ' + a.title)),
       a.rules && a.rules.length > 0 && h('button', { onclick: () => go('settings', { rule: a.rules[0] }) }, 'Adjust rule'),
       h('button', { onclick: e => act(async () => { await api('ack', { id: a.id, on: !a.acked }); await refresh(); }, e.target) }, a.acked ? 'Reopen' : 'Mark as handled')));
   if (focus === a.id) { el.style.background = 'var(--wash)'; }
   return el;
 }
+// Some rules are about one address, and only those can be silent for it.
+const quietable = a => a.client && !/[ /]/.test(a.client) && choices && a.rules.length > 0 && a.rules.every(r => choices.rules.some(c => c.id === r && c.client));
 // A button that asks once more before it acts.
 function sure(label, ask, fn) {
-  return h('button', { onclick: e => { const b = e.target; if (b.dataset.sure) return act(fn, b); b.dataset.sure = 1; b.textContent = ask; setTimeout(() => { delete b.dataset.sure; b.textContent = label; }, 4000); } }, label);
+  return h('button', { class: 'edit', onclick: e => { const b = e.target; if (b.dataset.sure) return act(fn, b); b.dataset.sure = 1; b.textContent = ask; setTimeout(() => { delete b.dataset.sure; b.textContent = label; }, 4000); } }, label);
 }
 async function enlist(list, ip, why) {
   await api('lists', { list, action: 'add', entry: ip + ' # ' + (why || 'added from the requests') });
@@ -365,7 +371,7 @@ async function enlist(list, ip, why) {
 async function alertsView(p) {
   const focus = p.get('focus'), q = spanQuery(p);
   if (focus) q.delete('last');
-  const all = await api('alerts?' + q);
+  const [all] = await Promise.all([api('alerts?' + q), getChoices()]);
   const want = p.get('severity'), left = all.filter(a => showAcked || !a.acked);
   const l = all.filter(a => !want || a.severity === want || a.id === focus).filter(a => showAcked || !a.acked || a.id === focus), done = all.length - all.filter(a => !a.acked).length, V = $('#view');
   const chips = h('div', { class: 'seg', role: 'group', 'aria-label': 'Severity' }, h('button', { 'aria-pressed': String(!want), onclick: () => go('alerts', { severity: null, ...(focus ? {} : {}) }) }, `All ${left.length}`), Object.keys(RANK).map(k => h('button', { 'aria-pressed': String(want === k), onclick: () => go('alerts', { severity: k }) }, sev(k, `${SEV[k][0]} ${left.filter(a => a.severity === k).length}`))));
@@ -388,8 +394,8 @@ function adviceItem(a) {
   if (a.snippets.length) show(Math.min(picked[a.id] || 0, a.snippets.length - 1));
   return h('article', { class: 'advice' }, h('div', { class: 'row' }, h('h3', {}, a.title), h('span', { class: 'tag' + (a.priority === 'high' ? ' bad' : '') }, a.priority === 'high' ? 'High priority' : a.priority === 'medium' ? 'Medium' : 'Low')),
     h('p', {}, h('b', {}, 'Why: '), a.why), h('p', {}, a.how), a.caution && h('p', { class: 'sub' }, h('b', {}, 'Before you do: '), a.caution), a.snippets.length > 0 && code,
-    h('div', { class: 'row', style: { marginTop: '10px' } }, a.apply && h('button', { class: 'primary', onclick: e => act(async () => { await api('advice', { id: a.id, action: 'apply' }); toast('Setting changed. The stored history was examined again with it.'); await refresh(); }, e.target) }, 'Apply to the monitor'),
-      h('button', { onclick: e => act(async () => { await api('advice', { id: a.id, action: 'dismiss' }); await refresh(); }, e.target) }, 'Dismiss')));
+    h('div', { class: 'row', style: { marginTop: '10px' } }, a.apply && h('button', { class: 'primary edit', onclick: e => act(async () => { await api('advice', { id: a.id, action: 'apply' }); toast('Setting changed. The stored history was examined again with it.'); await refresh(); }, e.target) }, 'Apply to the monitor'),
+      !a.pinned && h('button', { class: 'edit', onclick: e => act(async () => { await api('advice', { id: a.id, action: 'dismiss' }); await refresh(); }, e.target) }, 'Dismiss')));
 }
 async function adviceView(p) {
   const l = await api('advice?source=' + encodeURIComponent(p.get('source') || ''));
@@ -480,7 +486,7 @@ function lands(v) {
   getChoices().then(c => l.append(...c.countries.map(n => h('option', { value: n })))).catch(() => { });
   return [h('input', { name: 'country', list: 'lands', placeholder: 'Country', 'aria-label': 'Country', value: v || '', style: { width: '150px' } }), l];
 }
-const WHY = r => r.level === 4 ? 'Whitelisted: this server is on your whitelist, so nothing it does raises an alert.' : r.level === 3 ? `Blacklisted: this address is on ${r.list}.`
+const WHY = r => r.level === 5 ? 'Ignored by your settings: a detection rule that is switched off, or that leaves out this page, would have marked it.' : r.level === 4 ? 'Whitelisted: this server is on your whitelist, so nothing it does raises an alert.' : r.level === 3 ? `Blacklisted: this address is on ${r.list}.`
   : r.level === 2 ? (r.threat.some(t => t !== 'Login attempt') ? 'Suspicious: the request itself stands out.' : 'Suspicious: part of the activity behind an alert.')
   : r.level === 1 ? `Potentially suspicious: this request looks ordinary, but its address also sent suspicious traffic within ${S.settings.suspectHours} hours of it.` : '';
 async function requestsView(p) {
@@ -503,7 +509,7 @@ async function requestsView(p) {
   const pos = h('span', { class: 'sub small' }), up = h('button', { class: 'quiet', hidden: true, onclick: () => list.first() }, 'Back to newest');
   const details = r => h('div', { class: 'small', style: { overflowWrap: 'anywhere', padding: '4px 0 6px' } },
     [['Full request', r.method + ' ' + r.uri], ['Rating', WHY(r)], ['Why it stands out', r.note], ['User', r.user], ['Browser', r.ua], ['Came from', r.ref], ['Host', r.host], ['Encryption', r.tls], ['Site', S.sources.length > 1 ? r.source : '']].filter(x => x[1]).map(x => h('div', {}, h('span', { class: 'sub' }, x[0] + ': '), x[1])),
-    r.level < 3 && h('div', { class: 'row' }, h('button', { onclick: e => act(() => enlist('black', r.ip), e.target) }, 'Blacklist ' + r.ip), sure('Whitelist ' + r.ip, 'Ignore ' + r.ip + ' from now on?', () => enlist('white', r.ip))), r.level > 2 && h('button', { class: 'quiet', onclick: () => go('lists') }, 'Open Lists'));
+    (r.level < 3 || r.level === 5) && h('div', { class: 'row edits' }, h('button', { onclick: e => act(() => enlist('black', r.ip), e.target) }, 'Blacklist ' + r.ip), sure('Whitelist ' + r.ip, 'Ignore ' + r.ip + ' from now on?', () => enlist('white', r.ip))), (r.level === 3 || r.level === 4) && h('button', { class: 'quiet', onclick: () => go('lists') }, 'Open Lists'));
   const list = d.requests.length > 0 && endless({
     label: 'Requests, newest first', first: d, load: after => api(`requests?${q}&after=${encodeURIComponent(after)}`),
     cols: [['Rating', 186], ['Time', 136], ['Address', 158], ['Status', 62, 'n'], ['Request', 0, 'name'], ['Sent', 80, 'n'], ['Time taken', 92, 'n']],
@@ -590,13 +596,22 @@ function listCard(d, list, fresh) {
     rows.length ? h('div', { class: 'tall entries' }, rows.map(row)) : h('div', { class: 'empty' }, 'Nothing on this list yet.'),
     st && h('p', { class: 'sub small' }, 'SHA-256: ', h('span', { class: 'mono wrap' }, st.sha256), `, recorded ${fFull.format(new Date(st.time))} as no. ${st.seq}`),
     !white && [h('h3', { class: 'group' }, 'List files'), d.files.map(f => h('div', { class: 'row place' }, h('span', {}, h('span', { class: 'mono' }, f.name), h('span', { class: f.problem ? 'down' : 'sub' }, ' ' + (f.problem || `${n0(f.entries)} entries${f.skipped ? `, ${n0(f.skipped)} lines skipped` : ''}`)), f.sha256 && h('div', { class: 'sub small mono wrap' }, f.sha256)), h('button', { class: 'quiet', onclick: e => post({ action: 'removeFile', entry: f.name }, e.target, 'Removed.') }, 'Remove'))),
-      h('p', { class: 'sub small' }, 'Load a list you downloaded elsewhere: one address, range or CIDR block on each line, with or without comments. Files put into the “blacklists” folder of the monitor’s data are picked up by themselves.'), h('button', { onclick: () => file.click() }, 'Add list file'), file]);
+      h('p', { class: 'sub small' }, 'Load a list you downloaded elsewhere: one address, range or CIDR block on each line, with or without comments. Files put into the “blacklists” folder of the monitor’s data are picked up by themselves.'), h('button', { class: 'edit', onclick: () => file.click() }, 'Add list file'), file]);
+}
+// Silences: one rule, one address, until a date.
+function silences(fresh) {
+  const now = Date.now(), l = S.settings.silences.filter(x => x.until > now), name = id => (choices.rules.find(r => r.id === id) || { name: id }).name;
+  return h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Silenced alerts')),
+    h('p', { class: 'sub' }, 'One kind of alert about one address stays silent until a date. Set this with “Silence this for…” on an alert. It hides far less than the whitelist, and it ends by itself.'),
+    l.length ? l.map(x => h('div', { class: 'row place' }, h('span', { class: 'grow' }, h('span', { class: 'mono' }, x.ip), h('span', { class: 'sub' }, ` ${name(x.rule)}, until ${fFull.format(x.until)}`)), h('button', { class: 'quiet', onclick: e => act(async () => { await api('silence', { rules: [x.rule], ip: x.ip, days: 0 }); await fresh(); toast('Reported again from now on.'); }, e.target) }, 'End now'))) : h('div', { class: 'empty' }, 'Nothing is silenced.'));
 }
 async function listsView(d) {
+  await getChoices();
   d ||= await api('lists');
   const fresh = async x => { S = await api('state'); nav(); await listsView(x); };
   const hash = x => x ? h('span', { class: 'mono', title: x }, x.slice(0, 12)) : '';
   $('#view').replaceChildren(...[h('div', { class: 'grid2 lists' }, listCard(d, 'white', fresh), listCard(d, 'black', fresh)),
+    silences(fresh),
     h('p', { class: 'sub' }, 'If an address is on both lists, the narrower entry wins, and the blacklist wins a tie. Your whitelist always wins over list files.'),
     h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Changes to the lists'), h('span', { class: 'tag ' + (d.intact ? 'on' : 'bad') }, d.intact ? 'Hash chain intact' : 'Hash chain broken')),
       h('p', { class: 'sub' }, 'Every change is hashed, chained to the record before it and reported. If someone changes your own entries outside the monitor, that is a critical alert.'),
@@ -604,9 +619,9 @@ async function listsView(d) {
 }
 
 // ---- configuration files ----
-const EVENTS = { watch: 'Started watching', baseline: 'First recorded', changed: 'Changed', permissions: 'Permissions changed', added: 'New file', removed: 'Removed', unreadable: 'Cannot be read', unwatch: 'Stopped watching', 'watch-app': 'Started checking', 'unwatch-app': 'Stopped checking', tampered: 'History altered', list: 'First recorded', 'list-changed': 'Changed', 'list-removed': 'Removed', 'list-restored': 'Put back' };
-const LOUD = ['changed', 'permissions', 'added', 'removed', 'unreadable', 'tampered', 'list-changed', 'list-removed', 'list-restored'];
-const VERDICTS = { altered: ['Altered', 'bad'], unsigned: ['Unsigned', 'bad'], unknown: ['Not checked', ''], named: ['Strong name only', ''], own: ['Your own, unsigned', ''], signed: ['Signed', 'on'] };
+const EVENTS = { watch: 'Started watching', baseline: 'First recorded', changed: 'Changed', permissions: 'Permissions changed', added: 'New file', removed: 'Removed', unreadable: 'Cannot be read', unwatch: 'Stopped watching', 'watch-app': 'Started checking', 'unwatch-app': 'Stopped checking', tampered: 'History altered', list: 'First recorded', 'list-changed': 'Changed', 'list-removed': 'Removed', 'list-restored': 'Put back', settings: 'Settings recorded', 'settings-changed': 'Settings changed', 'settings-watch': 'Settings recorded', 'settings-restored': 'Settings put back', signin: 'Failed sign-ins' };
+const LOUD = ['changed', 'permissions', 'added', 'removed', 'unreadable', 'tampered', 'list-changed', 'list-removed', 'list-restored', 'settings-changed', 'settings-restored', 'signin'];
+const VERDICTS = { altered: ['Altered', 'bad'], unsigned: ['Unsigned', 'bad'], selfmade: ['Own certificate', 'bad'], unknown: ['Not checked', ''], named: ['Strong name only', ''], own: ['Your own, unsigned', ''], signed: ['Signed', 'on'] };
 const SIGS = { none: 'No', valid: 'Yes', broken: 'Does not match', delayed: 'Key only', unknown: 'Cannot be checked' };
 function appCard(d, post) {
   const l = d.files.filter(f => f.asm && f.state !== 'removed'), n = {}, order = Object.keys(VERDICTS);
@@ -686,13 +701,14 @@ function ruleCard(s, catalog, focus) {
   const row = r => {
     const t = s.tuning[r.id] ||= {}, drop = r.id === 'drop', off = () => drop ? !s.dropAlerts : !!t.off, el = h('div', { class: 'rule', id: 'r-' + r.id });
     const limit = r.limit && r.limit !== 'attackHits';
+    if (r.locked) return h('div', { class: 'rule', id: 'r-' + r.id }, h('span'), h('div', { class: 'about' }, h('b', {}, r.name), h('div', { class: 'sub small' }, r.about)), h('div', { class: 'knobs' }, h('span', { class: 'sub small' }, r.usual + '. Always on, because it guards the monitor itself.')));
     const draw = () => {
       const changed = t.severity || t.sensitivity || t.min || (t.except || []).length || t.off;
       el.classList.toggle('off', off());
       el.replaceChildren(h('label', { class: 'on' }, h('input', { type: 'checkbox', checked: !off(), 'aria-label': 'Use the rule ' + r.name, onchange: e => { if (drop) s.dropAlerts = e.target.checked; else t.off = !e.target.checked; draw(); } })),
         h('div', { class: 'about' }, h('b', {}, r.name), changed && h('span', { class: 'tag on' }, 'Changed'), h('div', { class: 'sub small' }, r.about),
           r.pages && h('details', { open: focus === r.id || (t.except || []).length > 0 }, h('summary', { class: 'small' }, (t.except || []).length ? `Not on ${t.except.length === 1 ? '1 page' : t.except.length + ' pages'}` : 'Leave out pages'),
-            h('textarea', { rows: 2, value: (t.except || []).join('\n'), placeholder: '/search\n/api/*', 'aria-label': 'Pages without the rule ' + r.name, oninput: e => t.except = e.target.value.split('\n').filter(x => x.trim()) }), h('div', { class: 'sub small' }, 'One page on each line; /api/* covers everything below /api/. Applies to requests read from now on.'))),
+            h('textarea', { rows: 2, value: (t.except || []).join('\n'), placeholder: '/search\n/api/*', 'aria-label': 'Pages without the rule ' + r.name, oninput: e => t.except = e.target.value.split('\n').filter(x => x.trim()) }), h('div', { class: 'sub small' }, 'One page on each line; /api/* covers everything below /api/. Applies to requests read from now on, which are shown as ignored.'))),
         h('div', { class: 'knobs' }, h('label', {}, h('span', { class: 'sub small' }, 'Severity'), pick('Severity of ' + r.name, t.severity || '', [['', 'Automatic'], ['info', 'Risk'], ['warning', 'Issue'], ['critical', 'Critical']], v => { t.severity = v; draw(); }), h('span', { class: 'sub small' }, t.severity ? 'Always ' + SEV[t.severity][0].toLowerCase() : r.usual)),
           r.measure && h('label', {}, h('span', { class: 'sub small' }, 'Sensitivity'), pick('Sensitivity of ' + r.name, t.sensitivity || '', [['', 'As above'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], v => { t.sensitivity = v; draw(); })),
           limit ? h('label', {}, h('span', { class: 'sub small' }, 'Limit'), h('input', { type: 'number', min: 1, value: s[r.limit], oninput: e => s[r.limit] = Number(e.target.value) }), h('span', { class: 'sub small' }, r.unit))
@@ -727,7 +743,8 @@ function countryCard() {
 function nav() {
   const { view } = route(), loud = S.counts.critical + S.counts.warning;
   $('#nav').replaceChildren(...Object.entries(VIEWS).map(([k, n]) => h('a', { href: '#' + k, 'aria-current': k === view ? 'page' : null, onclick: e => { e.preventDefault(); go(k); } }, n, k === 'alerts' && loud > 0 && h('span', { class: 'count ' + (S.counts.critical ? '' : 'issue'), title: `${S.counts.critical} critical, ${S.counts.warning} issues, ${S.counts.info} risks` }, loud), k === 'advice' && adviceN > 0 && h('span', { class: 'count mild', title: 'high priority' }, adviceN))));
-  $('#live').replaceChildren(h('span', { class: 'dot' + (S.live ? ' on' : '') }), S.live ? 'Live' : S.sources.length ? 'Past logs' : 'No logs yet', S.demo ? ', simulated data' : '');
+  $('#live').replaceChildren(h('span', { class: 'dot' + (S.live ? ' on' : '') }), S.live ? 'Live' : S.sources.length ? 'Past logs' : 'No logs yet', S.demo ? ', simulated data' : '', S.viewing ? ', view only' : '');
+  document.body.classList.toggle('viewing', !!S.viewing);
   $('#credit').replaceChildren(S.geo.link ? h('a', { href: S.geo.link, target: '_blank', rel: 'noopener noreferrer' }, S.geo.credit) : S.geo.credit);
   document.title = (S.open ? `(${S.open}) ` : '') + 'Web Traffic Monitor';
 }

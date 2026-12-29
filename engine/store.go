@@ -55,6 +55,7 @@ type Source struct {
 	Shapes    Shapes
 	Posture   Posture
 	Stack     Stack
+	Events    []Event
 
 	pairs   pairs
 	hours   map[int64]*Hour
@@ -67,6 +68,8 @@ type Source struct {
 	det     *detector
 	alerts  []*Alert
 	stale   bool // data changed behind the detector
+	fresh   bool // Events has something new
+	trouble trouble
 	lastRe  time.Time
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -108,6 +111,7 @@ type Engine struct {
 	sealer     *sealing
 	suspects   map[string][]mark // by address
 	times      blockTimes
+	learnedAt  time.Time
 	chainHead  chainHead
 	geoStamp   string // the installed file last read
 	geoFixed   bool   // set by the demo
@@ -206,7 +210,7 @@ func (e *Engine) rollPath(s *Source, h int64) string {
 	return filepath.Join(e.srcDir(s), fmt.Sprintf("%d.roll", h))
 }
 
-const rollVersion = 4
+const rollVersion = 5
 
 type rollup struct {
 	Version int
@@ -243,6 +247,7 @@ func (e *Engine) load(s *Source) {
 	wg.Wait()
 	s.Segments = nil
 	s.span()
+	e.loadLearned(s)
 }
 
 func (e *Engine) loadHour(s *Source, start, n int64) *Hour {
@@ -431,8 +436,13 @@ func (e *Engine) add(s *Source, r *parse.Record, agent string) {
 	if r.Unproxied {
 		s.Unproxied++
 	}
-	if len(e.set.LoginPages) > 0 && r.Method != "GET" && r.Method != "HEAD" && slices.ContainsFunc(e.set.LoginPages, func(x string) bool { return pageMatches(x, r.Path) }) {
+	mine := slices.ContainsFunc(e.set.LoginPages, func(x string) bool { return pageMatches(x, r.Path) })
+	if mine && r.Method != "GET" && r.Method != "HEAD" {
 		r.Threat |= parse.Login
+	}
+	login := mine || parse.IsLoginPath(r.Path)
+	if s.Shapes.told == nil {
+		s.Shapes.told, s.Posture.told, s.Stack.told = s.habitChanged, s.habitChanged, s.habitChanged
 	}
 	if r.Threat&parse.Probe != 0 && s.Stack.habitual(r) {
 		r.Threat &^= parse.Probe
@@ -444,7 +454,7 @@ func (e *Engine) add(s *Source, r *parse.Record, agent string) {
 		r.Threat |= parse.Verb
 		r.Note = strings.TrimPrefix(r.Note+"; "+why, "; ")
 	}
-	if r.Change = s.Posture.check(r, agent, e.country); r.Change != "" {
+	if r.Change = s.Posture.check(r, agent, login, e.country); r.Change != "" {
 		r.Threat |= parse.Shift
 	} else if r.Change = s.pairs.check(r); r.Change != "" {
 		r.Threat |= parse.Pair
@@ -508,7 +518,7 @@ func (e *Engine) Checkpoint() error {
 			}
 			segs[h.Start] = h.segLen
 		}
-		cp := Source{ID: s.ID, Name: s.Name, Format: s.Format, Forwarded: s.Forwarded, Proxies: s.Proxies, Unproxied: s.Unproxied, Paths: s.Paths, Detected: s.Detected, Lines: s.Lines, Skipped: s.Skipped, BadLine: s.BadLine, Segments: segs}
+		cp := Source{ID: s.ID, Name: s.Name, Format: s.Format, Forwarded: s.Forwarded, Proxies: s.Proxies, Unproxied: s.Unproxied, Paths: s.Paths, Detected: s.Detected, Lines: s.Lines, Skipped: s.Skipped, BadLine: s.BadLine, Segments: segs, Events: slices.Clone(s.Events)}
 		for _, k := range s.Cursors {
 			x := *k
 			cp.Cursors = append(cp.Cursors, &x)
@@ -522,6 +532,14 @@ func (e *Engine) Checkpoint() error {
 	b, err := json.Marshal(&c)
 	if err != nil {
 		return err
+	}
+	if time.Since(e.learnedAt) > 10*time.Minute || e.ctx.Err() != nil {
+		e.learnedAt = time.Now()
+		e.mu.Lock()
+		for _, s := range e.sources {
+			e.saveLearned(s)
+		}
+		e.mu.Unlock()
 	}
 	return atomicWrite(filepath.Join(e.dir, "state.json"), func(f *os.File) error { _, err := f.Write(b); return err })
 }
@@ -545,6 +563,7 @@ func (e *Engine) expire(s *Source) {
 		s.span()
 		s.newest = max(s.newest, newest)
 		s.alerts = slices.DeleteFunc(s.alerts, func(a *Alert) bool { return a.Last < lim*hourMS })
+		s.Events = slices.DeleteFunc(s.Events, func(x Event) bool { return x.Time < lim*hourMS })
 	}
 }
 
@@ -559,6 +578,9 @@ func (e *Engine) housekeeping() {
 		case <-tick.C:
 		}
 		e.detectLive()
+		if n%60 == 0 {
+			e.watchSilence(time.Now().UnixMilli())
+		}
 		if n%10 == 0 {
 			e.reloadCountries()
 			e.checkLists(n%60 == 0)
@@ -619,7 +641,7 @@ func (e *Engine) saveSettings(s Settings) error {
 		return err
 	}
 	e.mu.Lock()
-	lists := listHash(e.set.TrustedIPs) != listHash(s.TrustedIPs) || listHash(e.set.Blacklist) != listHash(s.Blacklist)
+	lists := listHash(e.set.TrustedIPs) != listHash(s.TrustedIPs) || listHash(e.set.Blacklist) != listHash(s.Blacklist) || e.set.others().hash() != s.others().hash()
 	e.set, e.white = s, s.trusted()
 	e.mu.Unlock()
 	if b := e.black.Load(); b != nil {

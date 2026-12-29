@@ -201,3 +201,7 @@ td.marked .bar { grid-column: 2; }
 .endless .end div { position: sticky; left: 8px; width: fit-content; max-width: min(900px, calc(100vw - 60px)); }
 .endless td.name { max-width: none; width: auto; }
 @media (max-width: 700px) { .endless table { min-width: 860px; } .endless th:first-child { width: 58px !important; } .endless .sev.lv { font-size: 0; } }
+.l5 { fill: var(--axis); background: var(--axis); }
+.tip .r i.l5 { height: 10px; }
+.lv5 > td:first-child { box-shadow: inset 4px 0 var(--axis); }
+.viewing .edit, .viewing .edits, .viewing .drop, .viewing form:has(button.primary):not(:has(select[name=threat])), .viewing .save .primary, .viewing .place button { display: none; }

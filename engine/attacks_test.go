@@ -155,13 +155,13 @@ func TestAttacksAreReported(t *testing.T) {
 		}, nil},
 		{"web shell", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", "/wso.php", 200, 512, "") }, []string{"critical Possible web shell"}},
 
-		{"one command injection that worked", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", command, 200, 900, "") }, []string{"warning Command or code injection from " + bad}},
+		{"one command injection that worked", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", command, 200, 900, "") }, []string{"critical Command or code injection from " + bad}},
 		{"one command injection that was refused", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", command, 403, 900, "") }, nil},
 		{"slow attack", nil, parse.Options{}, func(g traffic) {
 			for i := range 30 {
 				g.add(20+i/2*10, i%2*20, bad, "-", "GET", union, 200, 900+i, "")
 			}
-		}, []string{"warning SQL injection from " + bad}},
+		}, []string{"critical SQL injection from " + bad}},
 		{"attack from many addresses", nil, parse.Options{}, func(g traffic) {
 			for i := range 200 {
 				k := i % 100

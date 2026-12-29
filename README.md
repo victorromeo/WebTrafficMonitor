@@ -10,7 +10,7 @@ This writes four days of simulated traffic with planted incidents, then keeps ad
 
 ## Use it
 
-Start `wtm` and open http://127.0.0.1:8686. Under **Sources** either:
+Start `wtm`. It prints a link that opens the dashboard, with a key only you have; your browser then remembers it for 30 days. `wtm link` prints the link again. Under **Sources** either:
 
 - **follow** a log on the same computer, for example `/var/log/nginx/access.log*`, or
 - **drop in** older files, plain, `.gz` or `.bz2`.
@@ -22,6 +22,7 @@ The same from a terminal:
     wtm analyze --json --fail-on critical access.log        # for scripts
     wtm check access.log                                    # how would this be read?
     wtm countries dbip-country-lite.mmdb.gz                 # update the country data
+    wtm link                                                # the link that opens the dashboard
     wtm configs                                             # verify the history of config files
     wtm assemblies C:\inetpub\wwwroot\shop                  # unsigned or altered program files
 
@@ -47,23 +48,32 @@ It is best to let the web server log the visitor's address; Recommendations has 
 |---|---|
 | Spikes | Requests, visitors, bandwidth, 4xx, 5xx, response time, logins, attack requests or unusual queries far above the last hour and, after two days, above the same time on earlier days |
 | Traffic stopped | A silence much longer than this site usually has |
+| Log problems | A followed log that cannot be read, lost lines from its end, was emptied, or has been silent far longer than ever before |
 | Attacks by one client | SQL and NoSQL injection, cross-site scripting, path traversal, requests aimed at internal addresses, command and template injection, known attacks on products such as SharePoint or Confluence, probing for secrets, attack tools, password guessing, scanning, floods. Adds up over 5 minutes and over 24 hours |
 | Unreadable lines | Log lines that do not fit the format, which a visitor may cause on purpose to hide |
 | Unusual query | Parameters or values that do not fit what each page normally receives |
 | Unusual method | Methods the site or page does not use, refused methods, and shifts in the mix of methods |
-| Security change | A protected page answered without sign-in, a page accepting a new method, weaker or no encryption, an account used from a new network and browser at once |
+| Security change | A protected page answered without sign-in, whether it normally refuses strangers or sends them to a sign-in page, a page accepting a new method, weaker or no encryption, an account used from a new network and browser at once |
 | Address range | Many addresses in one range (/24, neighbouring /24s, or IPv6 /48) acting together |
 | Paired addresses | An unrelated address repeating another's rare requests, or one account alternating between two networks |
 | Technology mismatch | Pages of a kind the site does not have, such as `.php` on an ASP.NET site. It learns what a site is built with from the pages it serves; add more under Settings |
 | Blacklisted address | A visit from an address on your blacklist |
 | Config file | A watched file changed, appeared or disappeared |
-| Assembly | An unsigned `.dll` or `.exe`, or one altered after signing |
+| Assembly | An unsigned `.dll` or `.exe`, one altered after signing or signed with a certificate its maker created, a change of signer, and every other change to a program file |
 | Sensitive file | A file such as `.env` or a database dump that was served, or a page named like a known web shell that answered |
+| Normal redefined | The monitor learned that something it used to report is normal now |
+| The monitor itself | Changed settings and lists, an altered history, repeated failed sign-ins to the dashboard |
 | Your own rules | Any measure above or below a limit you set |
 
 Alerts have three severities: **Critical** (red octagon) needs action now, **Issue** (orange triangle) deserves a look, and **Risk** (blue diamond) is worth knowing and often harmless.
 
-Under **Settings, Detection rules** every rule can be switched off, given a fixed severity, and tuned with its own limit or sensitivity. Rules that look at single requests can leave out pages, for example a search page that legitimately receives SQL words. Saving examines the stored history again and shows how the number of alerts changed. Left-out pages apply to requests read from then on. When one alert has several causes, the most severe rule counts.
+Under **Settings, Detection rules** every rule can be switched off, given a fixed severity, and tuned with its own limit or sensitivity. Rules that look at single requests can leave out pages, for example a search page that legitimately receives SQL words. The rules that guard the monitor itself are always on. Saving examines the stored history again and shows how the number of alerts changed. Left-out pages apply to requests read from then on. Requests that a rule would have marked are shown as ignored, and Recommendations reminds you while a rule about attacks is off. When one alert has several causes, the most severe rule counts.
+
+SQL injection, path traversal and command injection are critical as soon as the server answers one with success, however few there are.
+
+### What counts as normal
+
+The monitor learns from your visitors, and one of them could try to teach it something wrong. Once a page's habits are known, a new parameter, wider values or a new method only become normal when visitors from five networks (IPv4 /24 or IPv6 /48) used them over more than a day. A sensitive page such as an admin tool needs 25 networks and three days. Each change is reported. A page that refused strangers stays protected until you say otherwise: Recommendations asks you. After a release that adds parameters, expect a day of alerts about unusual queries. What was learned is kept over a restart.
 
 Alerts appear in the dashboard, optionally as browser notifications, and are added to `alerts.jsonl` in the data folder. To act on them, start the monitor with `--on-alert /path/to/program`. The program receives the alert as JSON on standard input, and `WTM_TITLE`, `WTM_SEVERITY` and `WTM_SOURCE` as environment variables.
 
@@ -80,26 +90,31 @@ Every request, live or past, has a rating with its own colour and symbol:
 | Suspicious, solid orange | The request itself stands out, or it was part of the activity behind an alert |
 | Blacklisted, red | The address is on your blacklist |
 | Whitelisted, green shield | The address is on your whitelist |
+| Ignored, grey | A detection matched, but the rule is off or leaves out this page |
 
 A rating is about the address, and offices, schools and mobile networks share addresses, so "potentially suspicious" is a hint, not a verdict.
 
 The table under **Requests** goes on for as long as you scroll. It only keeps the rows near the ones you are looking at, so memory stays low however far you go. It stops at 300,000 requests, which is about as tall as browsers can show; choose an earlier period to see older ones.
 
+## Silencing one alert
+
+If an alert about one address is harmless, choose **Silence this for…** on it. That one kind of alert about that one address stays silent for 1 to 90 days, and everything else the address does is still reported. Lists shows what is silenced and lets you end it early.
+
 ## Whitelist and blacklist
 
 Manage both under **Lists**: add, edit and remove addresses, ranges (`a - b`) and CIDR blocks, each with a note. Alerts and requests also have buttons for it.
 
-**Whitelist:** for servers you trust, such as your own security scanner. Their requests stay in the log, marked as whitelisted, but raise no alerts and count in no measure, spike or recommendation about threats. There is one exception: if a whitelisted server was actually given a sensitive file, such as `/.env`, you are still told, because anyone else can fetch it too. Whitelisting also applies to stored history, and removing an entry brings its alerts back.
+**Whitelist:** for servers you trust completely, such as your own security scanner. An entry can be at most a /16, or a /32 for IPv6. Their requests stay in the log, marked as whitelisted, but raise no alerts and count in no measure, spike or recommendation about threats. There is one exception: if a whitelisted server was actually given a sensitive file, such as `/.env`, you are still told, because anyone else can fetch it too. Whitelisting also applies to stored history, and removing an entry brings its alerts back.
 
 **Both lists:** if an address is on both, the narrower entry wins and the blacklist wins a tie. Your whitelist always wins over list files.
 
-**Change history:** every change to a list adds a hash-chained record and an alert.
+**Change history:** every change to a list, or to any other setting that decides what is reported, adds a hash-chained record and an alert.
 
 | Change | What happens |
 |---|---|
 | Made in the app | Recorded, reported as a risk |
-| `settings.json` edited while the monitor runs | Critical alert, and your entries are put back |
-| `settings.json` edited while the monitor is off | Critical alert at the next start; the edited list is in use |
+| `settings.json` edited while the monitor runs | Critical alert, and the earlier version is put back |
+| `settings.json` edited while the monitor is off | Critical alert at the next start; the edited version is in use |
 | A list file changed, added or removed | Recorded and reported; an issue if it was removed or lost more than half its entries |
 
 Someone who can write to the data folder could replace the whole history. Keep a copy of the latest record hash elsewhere if that matters to you.
@@ -118,11 +133,11 @@ Under **Config files**, or with `--watch-config PATH`, name the files or folders
 
 Each record contains the hash of the record before it, so editing or removing an old record breaks the chain, and the monitor raises an alert. `wtm configs` recalculates it and exits with status 2 if it is broken. To check it without this program: the `hash` of a line is the SHA-256 of that line without its `hash` field. Someone with full control of the computer could rebuild the whole chain, so note the latest hash elsewhere now and then; `wtm configs --contains HASH` tells whether it is still part of the history.
 
-`--watch-app FOLDER` checks every `.dll` and `.exe` in a site for a publisher signature (Authenticode) and, for .NET, a strong name. The two are reported separately, because a strong name only identifies a file and anyone can make one. A site's own builds are often unsigned; add their names, such as `Shop.*.dll`, to stop alerts about that. The check proves a file is what its signer signed. It does not check whether the signer's certificate is trusted or was withdrawn, and Windows files signed through a catalog appear as unsigned.
+`--watch-app FOLDER` checks every `.dll` and `.exe` in a site for a publisher signature (Authenticode) and, for .NET, a strong name. The two are reported separately, because a strong name only identifies a file and anyone can make one. A site's own builds are often unsigned; add their names, such as `Shop.*.dll`, to stop alerts about that; changes to them are then only noted as a risk. The check proves a file is what its signer signed. It does not check whether the signer's certificate is trusted or was withdrawn, and Windows files signed through a catalog appear as unsigned.
 
 ## Recommendations
 
-The **Recommendations** page proposes changes based on the last seven days: settings of the monitor, which you can apply with one click, and configuration for Nginx, Apache, IIS, Caddy, HAProxy or Traefik, which you copy yourself. The monitor never changes a web server.
+The **Recommendations** page proposes changes based on the last seven days: settings of the monitor, which you can apply with one click (never one that makes it less watchful), and configuration for Nginx, Apache, IIS, Caddy, HAProxy or Traefik, which you copy yourself. The monitor never changes a web server.
 
 ## What it cannot see
 
@@ -134,12 +149,18 @@ The **Recommendations** page proposes changes based on the last seven days: sett
 ## Privacy and security
 
 - All data stays in the data folder (shown at start, change it with `--data`). It holds visitors' addresses, so protect it like the logs. Older data is deleted after 30 days, counted from the newest request; change this in Settings.
-- Values of URL parameters such as `password` and `token` are hidden before anything is stored.
-- The dashboard only answers this computer. To reach it from others, give a password, and preferably a certificate:
+- Passwords, tokens, keys, codes and long random values are hidden before anything is stored: in the address, the referrer and in examples of lines that could not be read. What an older version stored stays as it was until it expires.
+- The dashboard only answers this computer, and only with its key. The key is in the file `access-key` in the data folder, which other accounts cannot read. Delete the file and restart to get a new one. `--no-key` turns this off.
+- To reach the dashboard from other computers, give a password of at least 12 characters and a certificate:
 
       wtm --listen 0.0.0.0:8686 --password-file pw.txt --tls-cert cert.pem --tls-key key.pem
 
-  Any user name works. Without a certificate the password travels unencrypted.
+  Any user name works. `--viewer-password-file` adds a second password for people who may look but not change anything. After five wrong passwords an address has to wait, longer each time, and you get an alert. From other computers, the dashboard can only add logs and files in the folders you named at the start; add more with `--allow-folder`. If a proxy in front of the monitor adds the encryption, use `--allow-http` instead of a certificate.
+- One log file may hold at most 20 GB once unpacked; change this with `--max-import`.
+
+**Changed in 1.5:** the key, the length of the password, and the certificate are now required. A setup that listens on other addresses without a certificate stops with a message that says what to add.
+
+To report a security problem, or to check a download, see [SECURITY.md](SECURITY.md).
 
 ## Run it as a service (Linux)
 
@@ -148,6 +169,7 @@ Edit the paths in `wtm.service`, then:
     sudo cp wtm /usr/local/bin/
     sudo cp wtm.service /etc/systemd/system/
     sudo systemctl enable --now wtm
+    sudo wtm link --data /var/lib/wtm      # the link to the dashboard
 
 ## Build from source
 
@@ -156,7 +178,7 @@ Needs Go 1.24 or later, and no network access.
     make          # build the program and run the tests
     make test     # only the tests
     make check    # also check formatting and likely mistakes
-    make dist     # packages for Windows, macOS and Linux, in dist/
+    make dist     # packages for Windows, macOS and Linux with their SHA-256, in dist/
     make help     # everything else
 
 On Windows, `make.bat` has the same targets and needs nothing but Go. In PowerShell, write `.\make test` instead of `make test`.

@@ -41,6 +41,7 @@ type Settings struct {
 	RetentionDays int               `json:"retentionDays"`
 	Dismissed     []string          `json:"dismissed"`    // recommendation ids
 	Tuning        map[string]Tuning `json:"tuning"`       // by rule
+	Silences      []Silence         `json:"silences"`     // one rule for one address, for a while
 	Blacklist     []string          `json:"blacklist"`    // address or range, then optionally # and a note
 	SuspectHours  int               `json:"suspectHours"` // how long an address stays suspect around suspicious traffic
 	AppPaths      []string          `json:"appPaths"`     // application folders whose program files are checked
@@ -51,7 +52,7 @@ type Settings struct {
 // DefaultSettings returns the starting configuration.
 func DefaultSettings() Settings {
 	return Settings{Sensitivity: "medium", MinRequests: 100, FloodPerMin: 300, LoginAttempts: 15, NotFound: 40, AttackHits: 3, SlowHits: 10, LoginPages: []string{}, OddQueries: 10, OddMethods: 8, WrongTech: 8, Stack: []string{}, RangeClients: 10, DropAlerts: true,
-		TrustedIPs: []string{}, Rules: []Rule{}, RetentionDays: 30, Dismissed: []string{}, Tuning: map[string]Tuning{}, Blacklist: []string{}, SuspectHours: 24, ConfigPaths: []string{}, AppPaths: []string{}, OwnPrograms: []string{}}
+		TrustedIPs: []string{}, Rules: []Rule{}, RetentionDays: 30, Dismissed: []string{}, Tuning: map[string]Tuning{}, Silences: []Silence{}, Blacklist: []string{}, SuspectHours: 24, ConfigPaths: []string{}, AppPaths: []string{}, OwnPrograms: []string{}}
 }
 
 // Metrics that rules can use.
@@ -94,6 +95,9 @@ func (s *Settings) Validate() error {
 		}
 	}
 	if err := s.checkTuning(); err != nil {
+		return err
+	}
+	if err := s.checkSilences(); err != nil {
 		return err
 	}
 	if s.Rules == nil {
