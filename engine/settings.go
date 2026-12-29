@@ -28,6 +28,8 @@ type Settings struct {
 	LoginAttempts int               `json:"loginAttempts"` // one client, in 5 minutes
 	NotFound      int               `json:"notFound"`      // one client, 404s in 5 minutes
 	AttackHits    int               `json:"attackHits"`    // one client, attack requests in 5 minutes
+	SlowHits      int               `json:"slowHits"`      // one client, attack requests in 24 hours
+	LoginPages    []string          `json:"loginPages"`    // sign-in pages with unusual names
 	OddQueries    int               `json:"oddQueries"`    // one client, unusual queries in 5 minutes
 	OddMethods    int               `json:"oddMethods"`    // one client, unusual methods in 5 minutes
 	WrongTech     int               `json:"wrongTech"`     // one client, requests for technology the site does not use, in 5 minutes
@@ -48,7 +50,7 @@ type Settings struct {
 
 // DefaultSettings returns the starting configuration.
 func DefaultSettings() Settings {
-	return Settings{Sensitivity: "medium", MinRequests: 100, FloodPerMin: 300, LoginAttempts: 15, NotFound: 40, AttackHits: 3, OddQueries: 10, OddMethods: 8, WrongTech: 8, Stack: []string{}, RangeClients: 10, DropAlerts: true,
+	return Settings{Sensitivity: "medium", MinRequests: 100, FloodPerMin: 300, LoginAttempts: 15, NotFound: 40, AttackHits: 3, SlowHits: 10, LoginPages: []string{}, OddQueries: 10, OddMethods: 8, WrongTech: 8, Stack: []string{}, RangeClients: 10, DropAlerts: true,
 		TrustedIPs: []string{}, Rules: []Rule{}, RetentionDays: 30, Dismissed: []string{}, Tuning: map[string]Tuning{}, Blacklist: []string{}, SuspectHours: 24, ConfigPaths: []string{}, AppPaths: []string{}, OwnPrograms: []string{}}
 }
 
@@ -65,7 +67,7 @@ func (s *Settings) Validate() error {
 		v    int
 		a, b int
 	}{{"Smallest spike", s.MinRequests, 5, 1e6}, {"Flood limit", s.FloodPerMin, 10, 1e7}, {"Login attempts", s.LoginAttempts, 3, 1e6},
-		{"Missing pages", s.NotFound, 5, 1e6}, {"Attack requests", s.AttackHits, 1, 1e6}, {"Unusual queries", s.OddQueries, 1, 1e6}, {"Unusual methods", s.OddMethods, 1, 1e6}, {"Technology mismatches", s.WrongTech, 1, 1e6}, {"Addresses in one range", s.RangeClients, 3, 250}, {"Days to keep", s.RetentionDays, 1, 3650}, {"Hours an address stays suspect", s.SuspectHours, 0, 8760}} {
+		{"Missing pages", s.NotFound, 5, 1e6}, {"Attack requests", s.AttackHits, 1, 1e6}, {"Attack requests in 24 hours", s.SlowHits, 1, 1e6}, {"Unusual queries", s.OddQueries, 1, 1e6}, {"Unusual methods", s.OddMethods, 1, 1e6}, {"Technology mismatches", s.WrongTech, 1, 1e6}, {"Addresses in one range", s.RangeClients, 3, 250}, {"Days to keep", s.RetentionDays, 1, 3650}, {"Hours an address stays suspect", s.SuspectHours, 0, 8760}} {
 		if x.v < x.a || x.v > x.b {
 			return fmt.Errorf("%s must be between %d and %d", x.n, x.a, x.b)
 		}
@@ -76,6 +78,12 @@ func (s *Settings) Validate() error {
 	}
 	if s.Blacklist, err = cleanEntries("blacklist", s.Blacklist); err != nil {
 		return err
+	}
+	if s.LoginPages, err = cleanPages("Sign-in pages", s.LoginPages); err != nil {
+		return err
+	}
+	if s.LoginPages == nil {
+		s.LoginPages = []string{}
 	}
 	if s.Stack == nil {
 		s.Stack = []string{}

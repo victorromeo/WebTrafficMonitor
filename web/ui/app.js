@@ -338,6 +338,8 @@ function alertItem(a, focus) {
   if (a.metric === 'error5_pct') q.status = '5xx';
   if (a.kind === 'blacklist') q.level = 'blacklisted';
   if (a.kind === 'pair') { delete q.ip; q.threat = 'pair'; q.from = a.start - 6e5; }
+  if (a.kind === 'unreadable') q.method = 'UNREADABLE';
+  if (a.kind === 'attacks') q.threat = 'any';
   if (a.kind === 'query') q.threat = 'query';
   if (a.kind === 'technology') q.threat = 'technology';
   if (a.kind === 'security' && a.title.startsWith('Connection')) q.threat = 'security';
@@ -520,7 +522,7 @@ async function requestsView(p) {
 
 // ---- sources ----
 function sourceForm() {
-  const name = h('input', { value: 'My site', maxlength: 80 }), path = h('input', { placeholder: navigator.platform.startsWith('Win') ? 'C:\\inetpub\\logs\\LogFiles\\W3SVC1\\*.log' : '/var/log/nginx/access.log*', spellcheck: false }), fmt = h('input', { placeholder: 'Recognised automatically', spellcheck: false }), fwd = h('input', { type: 'checkbox' }), out = h('div', { role: 'status' });
+  const name = h('input', { value: 'My site', maxlength: 80 }), path = h('input', { placeholder: navigator.platform.startsWith('Win') ? 'C:\\inetpub\\logs\\LogFiles\\W3SVC1\\*.log' : '/var/log/nginx/access.log*', spellcheck: false }), fmt = h('input', { placeholder: 'Recognised automatically', spellcheck: false }), fwd = h('input', { type: 'checkbox', onchange: () => prox.parentElement.hidden = !fwd.checked }), prox = h('input', { placeholder: '10.0.0.0/8, 203.0.113.7', spellcheck: false }), out = h('div', { role: 'status' });
   const file = h('input', { type: 'file', multiple: true, hidden: true, onchange: () => send([...file.files]) });
   const send = async files => {
     hold = true;
@@ -528,7 +530,7 @@ function sourceForm() {
     for (const f of files) {
       const line = h('p', {}, `Reading ${f.name}…`); out.append(line);
       try {
-        const r = await api('import?' + new URLSearchParams({ source: name.value, file: f.name, format: fmt.value, forwarded: fwd.checked }), f, true);
+        const r = await api('import?' + new URLSearchParams({ source: name.value, file: f.name, format: fmt.value, forwarded: fwd.checked, proxies: prox.value }), f, true);
         line.textContent = r.already ? `${f.name} was read before, so nothing was added.` : `${f.name}: ${n0(r.added)} requests added${r.skipped ? `, ${n0(r.skipped)} lines skipped` : ''}.`;
       } catch (e) { line.textContent = e.message; }
     }
@@ -539,9 +541,9 @@ function sourceForm() {
     h('p', {}, 'Drop log files here to study past traffic. Compressed .gz and .bz2 files work too.'), h('button', { onclick: () => file.click() }, 'Choose files'), file);
   return h('section', { class: 'card' }, h('div', { class: 'head' }, h('h2', {}, 'Add logs')), h('div', { class: 'form' },
     h('label', {}, 'Site name', name, h('span', { class: 'hint' }, 'Use one name for each web site. Its live log and older files belong together under one name.')),
-    h('label', {}, 'Follow a log on this computer', h('div', { class: 'row' }, h('span', { style: { flex: 1, display: 'grid', minWidth: '220px' } }, path), h('button', { class: 'primary', onclick: e => act(async () => { await api('sources', { action: 'follow', name: name.value, path: path.value, format: fmt.value, forwarded: fwd.checked }); path.value = ''; toast('Following. Existing entries are read first.'); S = await api('state'); filters(); listSources(); }, e.target) }, 'Follow')), h('span', { class: 'hint' }, 'A star matches several files, including rotated ones.')),
+    h('label', {}, 'Follow a log on this computer', h('div', { class: 'row' }, h('span', { style: { flex: 1, display: 'grid', minWidth: '220px' } }, path), h('button', { class: 'primary', onclick: e => act(async () => { await api('sources', { action: 'follow', name: name.value, path: path.value, format: fmt.value, forwarded: fwd.checked, proxies: prox.value }); path.value = ''; toast('Following. Existing entries are read first.'); S = await api('state'); filters(); listSources(); }, e.target) }, 'Follow')), h('span', { class: 'hint' }, 'A star matches several files, including rotated ones.')),
     drop, out,
-    h('details', {}, h('summary', {}, 'More options'), h('div', { class: 'form', style: { marginTop: '10px' } }, h('label', {}, 'Log format', fmt, h('span', { class: 'hint' }, 'Only for custom formats: paste the format string from log_format (Nginx) or LogFormat (Apache).')), h('label', { class: 'check' }, fwd, 'Behind a proxy: take the visitor address from X-Forwarded-For')))));
+    h('details', {}, h('summary', {}, 'More options'), h('div', { class: 'form', style: { marginTop: '10px' } }, h('label', {}, 'Log format', fmt, h('span', { class: 'hint' }, 'Only for custom formats: paste the format string from log_format (Nginx) or LogFormat (Apache).')), h('label', { class: 'check' }, fwd, 'Behind a proxy: take the visitor address from X-Forwarded-For'), h('label', { hidden: true }, 'Addresses of your proxies', prox, h('span', { class: 'hint' }, 'Separated by commas; for a CDN, its published ranges. The header is only believed when it comes from one of these, because visitors can write anything into it. If empty, proxies on private addresses are believed.'))))));
 }
 function listSources() {
   const box = $('#srcs'); if (!box) return;
@@ -549,7 +551,8 @@ function listSources() {
     h('div', { class: 'right' }, s.paths.length > 0 && h('button', { onclick: e => act(async () => { await api('sources', { action: 'unfollow', id: s.id }); await refresh(); }, e.target) }, 'Stop following'),
       h('button', { onclick: e => { const b = e.target; if (b.dataset.sure) act(async () => { await api('sources', { action: 'remove', id: s.id }); go('sources', { source: null }); await refresh(); }, b); else { b.dataset.sure = 1; b.textContent = 'Delete its stored history?'; setTimeout(() => { delete b.dataset.sure; b.textContent = 'Remove'; }, 4000); } } }, 'Remove'))),
     s.problem && h('p', { class: 'down' }, s.problem),
-    h('p', { class: 'sub' }, `${n0(s.lines - s.skipped)} requests`, s.oldest ? `, from ${fFull.format(s.oldest)} to ${fFull.format(s.newest)}` : '', s.detected ? `. Format: ${s.detected}.` : ''),
+    h('p', { class: 'sub' }, `${n0(s.lines - s.skipped)} requests`, s.oldest ? `, from ${fFull.format(s.oldest)} to ${fFull.format(s.newest)}` : '', s.detected ? `. Format: ${s.detected}.` : '', s.behind ? ` Behind ${s.proxies.length ? 'your proxies ' + s.proxies.join(', ') : 'proxies on private addresses'}.` : ''),
+    s.unproxied > 0 && h('p', { class: 'sub down' }, `${n0(s.unproxied)} requests came from a machine that is not one of your proxies, so their X-Forwarded-For was not believed.`),
     s.uses.length > 0 && h('p', { class: 'sub' }, 'Built with: ' + s.uses.join(', ') + '.'),
     s.asked.length > 0 && h('p', { class: 'sub' }, 'Asked for, but not used here: ' + s.asked.map(x => `${x.name} (${n0(x.req)})`).join(', ') + '.'),
     s.paths.length > 0 && h('p', { class: 'mono' }, s.paths.join(', ')),
@@ -646,7 +649,7 @@ async function configsView(d) {
 }
 
 // ---- settings ----
-const NUMS = [['attackHits', 'Attack requests', 'From one address in 5 minutes. The attack rules share this limit.'], ['suspectHours', 'Hours an address stays suspect', 'Its ordinary requests this long before and after suspicious ones are rated potentially suspicious. 0 means the same hour only.'], ['retentionDays', 'Days to keep', 'Older traffic is deleted from the monitor. Your log files are not touched.']];
+const NUMS = [['attackHits', 'Attack requests', 'From one address in 5 minutes. The attack rules share this limit. One successful command injection is always reported.'], ['slowHits', 'Attack requests in a day', 'From one address in 24 hours, for attackers who take their time.'], ['suspectHours', 'Hours an address stays suspect', 'Its ordinary requests this long before and after suspicious ones are rated potentially suspicious. 0 means the same hour only.'], ['retentionDays', 'Days to keep', 'Older traffic is deleted from the monitor. Your log files are not touched.']];
 const MNAMES = { requests: 'Requests a minute', visitors: 'Visitors a minute', bytes: 'MB sent a minute', error4_pct: '4xx, % of requests', error5_pct: '5xx, % of requests', p95_ms: 'Response time, 95th pct. (ms)', logins: 'Login attempts a minute', attacks: 'Attack requests a minute', odd_queries: 'Unusual queries a minute', wrong_tech: 'Technology mismatches a minute', nonget_pct: 'Not GET, % of requests' };
 async function settingsView(p) {
   S = await api('state');
@@ -661,6 +664,8 @@ async function settingsView(p) {
     h('div', { class: 'set' }, h('div', {}, h('b', {}, 'Sensitivity'), h('div', { class: 'sub small' }, 'How far from normal a measure must be. High notices more and raises more false alarms. Rules below can have their own.')), pick(s, 'sensitivity', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']], 'Sensitivity')),
     NUMS.map(([k, n, d]) => h('label', { class: 'set' }, h('div', {}, h('b', {}, n), h('div', { class: 'sub small' }, d)), num(s, k))),
     h('label', { class: 'set' }, h('div', {}, h('b', {}, 'Browser notifications'), h('div', { class: 'sub small' }, 'For new alerts while this page is open. Applies to this browser only.')), note)),
+    h('section', { class: 'card' }, h('h2', {}, 'Sign-in pages'), h('p', { class: 'sub' }, 'Pages named login, signin, auth and the like are recognised. Add yours if it has another name, one on each line, such as /members/enter or /portal/*. This applies to requests read from now on.'),
+      h('textarea', { rows: 2, value: s.loginPages.join('\n'), placeholder: '/members/enter', 'aria-label': 'Sign-in pages', oninput: e => s.loginPages = e.target.value.split('\n').filter(x => x.trim()) })),
     ruleCard(s, catalog, p && p.get('rule')),
     h('section', { class: 'card' }, h('h2', {}, 'Your own rules'), h('p', { class: 'sub' }, 'Raise an alert when a measure crosses a fixed limit.'), rules),
     h('section', { class: 'card' }, h('h2', {}, 'Technology'), h('p', { class: 'sub' }, 'The monitor works out what your sites are built with from the pages they serve; Sources shows the result. Tick anything it should also accept. This applies to requests read from now on.'),
@@ -784,9 +789,10 @@ function quiet() { refresh().catch(() => { }); }
 async function notify() {
   if (localStorage.notify !== '1' || !('Notification' in window) || Notification.permission !== 'granted') return;
   const l = (await api('alerts')).filter(a => a.open && !a.acked && a.severity !== 'info');
-  const fresh = told && l.filter(a => !told.has(a.id));
-  told = new Set([...(told || []), ...l.map(a => a.id)]);
-  for (const a of (fresh || []).slice(0, 3)) new Notification(`${SEV[a.severity][0]}: ${a.title}`, { body: a.detail, tag: a.id });
+  const key = a => a.id + ':' + a.grade; // told again when it gets worse
+  const fresh = told && l.filter(a => !told.has(key(a)));
+  told = new Set([...(told || []), ...l.map(key)]);
+  for (const a of (fresh || []).slice(0, 3)) new Notification(`${SEV[a.severity][0]}: ${a.title}`, { body: a.detail, tag: a.id, renotify: true });
 }
 addEventListener('hashchange', render);
 let rz; addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(draw, 150); });

@@ -44,6 +44,8 @@ var (
 
 // facts is what one source's history says, for the advice rules.
 type facts struct {
+	behind           bool
+	unproxied        int64
 	name, id, parser string
 	minutes          int64 // span of the data
 	req              uint64
@@ -65,7 +67,7 @@ type facts struct {
 }
 
 func (e *Engine) facts(s *Source, from, to int64) *facts {
-	f := &facts{name: s.Name, id: s.ID, parser: s.Detected, lines: s.Lines, skipped: s.Skipped, bad: s.BadLine, queries: s.Shapes.Seen, numbers: s.Shapes.numbersUnderAttack(), tls: s.Posture.TLS, oldTLS: s.Posture.OldTLS, plain: s.Posture.Plain, asked: s.Stack.asked(s.newest, e.set.Stack), uses: s.Stack.uses(s.newest), methods: s.Posture.usualMethods(), m: newMaps(hourKeys)}
+	f := &facts{behind: s.Forwarded, unproxied: s.Unproxied, name: s.Name, id: s.ID, parser: s.Detected, lines: s.Lines, skipped: s.Skipped, bad: s.BadLine, queries: s.Shapes.Seen, numbers: s.Shapes.numbersUnderAttack(), tls: s.Posture.TLS, oldTLS: s.Posture.OldTLS, plain: s.Posture.Plain, asked: s.Stack.asked(s.newest, e.set.Stack), uses: s.Stack.uses(s.newest), methods: s.Posture.usualMethods(), m: newMaps(hourKeys)}
 	if s.newest > 0 {
 		f.minutes = (s.newest - s.oldest) / minuteMS
 	}
@@ -238,7 +240,7 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 		p := proxies[0]
 		add(f, Advice{ID: "real-ip", Area: "monitor", Priority: "high", Title: "Record the visitor's address, not your proxy's",
 			Why:     fmt.Sprintf("%.0f%% of requests appear to come from %s. That looks like a load balancer or proxy, and it hides who is attacking.", 100*float64(share)/float64(f.req), strings.Join(proxies, " and ")),
-			How:     "Make the web server take the client address from X-Forwarded-For. If your log already ends with that header, you can instead add the log again with \"Behind a proxy\" ticked.",
+			How:     "Make the web server take the client address from X-Forwarded-For. If your log already ends with that header, you can instead add the log again under Sources with \"Behind a proxy\" ticked and your proxies' addresses filled in.",
 			Caution: "Only list proxies you control. Anyone else could fake the header.",
 			Snippets: []Snippet{
 				{"Nginx", "http { } or server { } block", fmt.Sprintf("set_real_ip_from %s;\nreal_ip_header X-Forwarded-For;\nreal_ip_recursive on;", p)},
@@ -246,6 +248,12 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 				{"Caddy", "global options block", fmt.Sprintf("servers {\n    trusted_proxies static %s\n}", p)},
 				{"Traefik", "static configuration", fmt.Sprintf("entryPoints:\n  websecure:\n    forwardedHeaders:\n      trustedIPs:\n        - \"%s\"", p)},
 			}})
+	}
+	if t := f.lines - f.skipped; f.behind && f.unproxied*20 > t {
+		add(f, Advice{ID: "proxies", Area: "monitor", Priority: "high", Title: "Name the proxies in front of your site",
+			Why:     fmt.Sprintf("%d of %d requests carried a visitor's address (X-Forwarded-For) from a machine you have not named as your proxy, so the monitor used that machine's address instead.", f.unproxied, t),
+			How:     "Under Sources, More options, tick \"Behind a proxy\" and enter the addresses of your proxies or the published ranges of your CDN. Then add the log again under the same site name. This counts for requests read from then on.",
+			Caution: "Only list proxies you control or pay for. Anyone else could write any address into the header, even one from your whitelist."})
 	}
 	if f.minutes < 2*day {
 		add(f, Advice{ID: "history", Area: "monitor", Priority: "low", Title: "Import older logs, so daily patterns are known",

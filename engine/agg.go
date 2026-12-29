@@ -40,6 +40,7 @@ type IPStat struct {
 	Bot                      bool
 	Sample                   string // the first attack request
 	OKSample                 string // the first one answered with 2xx
+	Landed                   uint32 // command or code injections answered with success
 	Verbs                    string // unusual methods it used
 	Asked                    string // technologies it asked for that the site does not use
 	AskedFor                 string // the first such path
@@ -73,6 +74,7 @@ func (s *IPStat) merge(o *IPStat) {
 		}
 		s.AttackOK += o.AttackOK
 	}
+	s.Landed += o.Landed
 	s.Bot = s.Bot || o.Bot
 	if s.Sample == "" {
 		s.Sample = o.Sample
@@ -101,8 +103,9 @@ type PathStat struct {
 	Bytes       int64
 	LatUS       int64
 	LatN        uint32
-	ProbeOK     uint32 // sensitive-file probes answered with 2xx
-	Secret      uint32 // requests with a password or token in the URL
+	ProbeOK     uint32  // sensitive-file probes answered with 2xx
+	OKSizes     []int64 // the different sizes of those answers, and of the front page; see okSize
+	Secret      uint32  // requests with a password or token in the URL
 	Login       uint32
 }
 
@@ -114,8 +117,35 @@ func (s *PathStat) merge(o *PathStat) {
 	s.LatUS += o.LatUS
 	s.LatN += o.LatN
 	s.ProbeOK += o.ProbeOK
+	for _, n := range o.OKSizes {
+		s.noteSize(n)
+	}
 	s.Secret += o.Secret
 	s.Login += o.Login
+}
+
+const (
+	sizeHead  = -1 // a HEAD request, which sends no content
+	sizePart  = -2 // a part of the file, whose size the visitor chose
+	manySizes = 6
+)
+
+// okSize is the size of a successful answer, as far as it says something
+// about the page.
+func okSize(r *parse.Record) int64 {
+	switch {
+	case r.Status == 206:
+		return sizePart
+	case r.Method == "HEAD":
+		return sizeHead
+	}
+	return r.Bytes
+}
+
+func (s *PathStat) noteSize(n int64) {
+	if len(s.OKSizes) < manySizes && !slices.Contains(s.OKSizes, n) {
+		s.OKSizes = append(s.OKSizes[:len(s.OKSizes):len(s.OKSizes)], n)
+	}
 }
 
 type (
@@ -154,10 +184,11 @@ type maps struct {
 	agents, refs, codes, meths, hosts map[string]uint32
 	nets                              map[string]*NetStat // nil in hour maps
 	rest                              map[string]uint32
+	how                               *sealing // which addresses to hold on to; nil in passing sums
 }
 
 func newMaps(max int) *maps {
-	return &maps{max, map[string]*IPStat{}, map[string]*PathStat{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, nil, map[string]uint32{}}
+	return &maps{max, map[string]*IPStat{}, map[string]*PathStat{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, map[string]uint32{}, nil, map[string]uint32{}, nil}
 }
 
 // joinNames adds the names in b that a does not have yet.
@@ -213,7 +244,9 @@ func (m *maps) ip(k string) *IPStat {
 		if len(m.ips) >= m.max {
 			for lim := uint32(1); len(m.ips) > m.max*3/4; lim *= 2 {
 				for k, v := range m.ips {
-					if v.Req <= lim {
+					// Someone who sends requests from thousands of addresses must
+					// not be able to push out the ones that matter.
+					if v.Req <= lim && (lim > 1<<16 || v.Attacks() == 0 && (m.how == nil || !m.how.keep(k))) {
 						delete(m.ips, k)
 					}
 				}
@@ -231,7 +264,7 @@ func (m *maps) path(k string) *PathStat {
 		if len(m.paths) >= m.max {
 			for lim := uint32(1); len(m.paths) > m.max*3/4; lim *= 2 {
 				for k, v := range m.paths {
-					if v.Req <= lim {
+					if v.Req <= lim && (lim > 1<<16 || v.ProbeOK == 0) {
 						delete(m.paths, k)
 					}
 				}
@@ -327,6 +360,9 @@ func (m *maps) add(r *parse.Record, agent string) {
 				s.OKVaries = true
 			}
 			s.AttackOK++
+			if r.Threat&parse.Landed != 0 {
+				s.Landed++
+			}
 		}
 	}
 	if m.nets != nil {
@@ -340,8 +376,11 @@ func (m *maps) add(r *parse.Record, agent string) {
 	} else if r.Status >= 400 {
 		p.E4++
 	}
-	if ok && r.Threat&parse.Probe != 0 {
+	if ok && r.Threat&parse.Probe != 0 && r.Method != "OPTIONS" {
 		p.ProbeOK++
+		p.noteSize(okSize(r))
+	} else if r.Path == "/" && r.Query == "" && r.Method == "GET" && r.Status == 200 {
+		p.noteSize(r.Bytes)
 	}
 	if r.Threat&parse.Secret != 0 {
 		p.Secret++
@@ -485,6 +524,12 @@ func (m *maps) compact(n int, how *sealing) *Dims {
 	if how != nil && len(m.ips) > len(d.IPs) {
 		extra := 0
 		for k, s := range m.ips {
+			if !seen[k] && how.listed(k) {
+				d.IPs = append(d.IPs, IPRow{k, *s})
+				seen[k] = true
+			}
+		}
+		for k, s := range m.ips {
 			if !seen[k] && extra < 500 && how.keep(k) {
 				d.IPs = append(d.IPs, IPRow{k, *s})
 				seen[k] = true
@@ -492,7 +537,7 @@ func (m *maps) compact(n int, how *sealing) *Dims {
 			}
 		}
 		for k, s := range m.ips {
-			if !seen[k] {
+			if how.country != nil && !seen[k] {
 				bump(m.rest, how.country(k), s.Req)
 			}
 		}
@@ -506,6 +551,12 @@ func (m *maps) compact(n int, how *sealing) *Dims {
 	for _, r := range m.topPaths(n/2, func(s *PathStat) uint32 { return s.E5*2 + s.ProbeOK*50 + s.Secret + s.Login }) {
 		if !seen[r.K] {
 			d.Paths = append(d.Paths, r)
+			seen[r.K] = true
+		}
+	}
+	for k, s := range m.paths { // secrets that were served are never left out
+		if s.ProbeOK > 0 && !seen[k] && len(d.Paths) < 2*n+300 && secretFile(k) {
+			d.Paths = append(d.Paths, PathRow{k, *s})
 		}
 	}
 	if m.nets != nil {
@@ -627,6 +678,8 @@ type Minute struct {
 	Alien                               uint32 // technology mismatches
 	AlienOnly                           uint32 // of those, the ones not already counted as attack or odd
 	NonGet                              uint32
+	Unread                              uint32 // lines that could not be read
+	UnreadEx                            string // one of them
 	Changes                             []Change
 	Bytes                               int64
 	Class                               [6]uint32 // by status/100; 0 is "no status"
@@ -640,12 +693,29 @@ type Minute struct {
 
 func (m *Minute) ipRows() []IPRow {
 	if m.m != nil {
-		return m.m.compact(40, nil).IPs
+		rows := m.m.compact(40, m.m.how.passing()).IPs
+		seen := make(map[string]bool, len(rows))
+		for i := range rows {
+			seen[rows[i].K] = true
+		}
+		for k, s := range m.m.ips { // however busy the minute, no attacker is left out
+			if s.Attacks() > 0 && !seen[k] {
+				rows = append(rows, IPRow{k, *s})
+			}
+		}
+		return rows
 	}
 	if m.D != nil {
 		return m.D.IPs
 	}
 	return nil
+}
+
+func (m *Minute) unread(n int, example string) {
+	m.Unread += uint32(n)
+	if m.UnreadEx == "" {
+		m.UnreadEx = strings.Clone(clip(example, 200))
+	}
 }
 
 func (m *Minute) into(t *maps) {
@@ -695,11 +765,13 @@ func (h *Hour) add(r *parse.Record, agent string, how *sealing) {
 	m := h.Min[i]
 	if m == nil {
 		m = &Minute{m: newMaps(minKeys)}
+		m.m.how = how
 		m.m.nets = map[string]*NetStat{}
 		h.Min[i] = m
 	}
 	if m.m == nil { // a late line for a minute that was already compacted
 		m.m = newMaps(minKeys)
+		m.m.how = how
 		if m.D == nil {
 			m.D = &Dims{} // the detector made this minute to note a silence
 		}
@@ -732,6 +804,9 @@ func (h *Hour) add(r *parse.Record, agent string, how *sealing) {
 	}
 	if r.Threat&parse.Attack != 0 {
 		m.Attack++
+	}
+	if r.Method == parse.Unreadable {
+		m.unread(1, r.Query)
 	}
 	if r.Threat&parse.Odd != 0 {
 		m.Odd++

@@ -737,7 +737,7 @@ func (e *Engine) ConfigAlerts(from, to int64) []Alert {
 	out := []Alert{}
 	for i := len(l) - 1; i >= 0; i-- {
 		if a := l[i]; a.Start >= from && a.Start < to {
-			a.Acked = e.acks[a.ID]
+			_, a.Acked = e.acks[a.ID]
 			out = append(out, a)
 		}
 	}

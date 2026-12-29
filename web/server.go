@@ -357,8 +357,8 @@ func (s *server) ack(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) settings(w http.ResponseWriter, r *http.Request) {
 	x := s.e.Settings()
-	x.Rules, x.Stack, x.Tuning = nil, nil, nil // lists are replaced, not merged
-	kept := x                                  // some lists are changed on a page of their own
+	x.Rules, x.Stack, x.Tuning, x.LoginPages = nil, nil, nil, nil // lists are replaced, not merged
+	kept := x                                                     // some lists are changed on a page of their own
 	// Decoding writes into the slices it is given, and these are the live ones.
 	x.ConfigPaths, x.AppPaths, x.OwnPrograms, x.Blacklist, x.TrustedIPs = nil, nil, nil, nil, nil
 	x.Dismissed = slices.Clone(x.Dismissed)
@@ -373,11 +373,16 @@ func (s *server) sources(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		Action, ID, Name, Path, Format string
 		Forwarded                      bool
+		Proxies                        string
 	}
 	if !body(w, r, &q) {
 		return
 	}
-	var err error
+	proxies, err := parse.ParseProxies(q.Proxies)
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
 	switch q.Action {
 	case "follow":
 		q.Path = strings.Trim(strings.TrimSpace(q.Path), `"`)
@@ -386,7 +391,7 @@ func (s *server) sources(w http.ResponseWriter, r *http.Request) {
 		} else if !filepath.IsAbs(q.Path) {
 			err = errors.New("enter the full path, starting from the root or drive")
 		} else {
-			_, err = s.e.AddSource(q.Name, []string{q.Path}, parse.Options{Format: q.Format, Forwarded: q.Forwarded})
+			_, err = s.e.AddSource(q.Name, []string{q.Path}, parse.Options{Format: q.Format, Forwarded: q.Forwarded, Proxies: proxies})
 		}
 	case "unfollow":
 		err = s.e.Unfollow(q.ID)
@@ -400,7 +405,12 @@ func (s *server) sources(w http.ResponseWriter, r *http.Request) {
 
 func (s *server) imports(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	src, err := s.e.AddSource(q.Get("source"), nil, parse.Options{Format: q.Get("format"), Forwarded: q.Get("forwarded") == "true"})
+	proxies, err := parse.ParseProxies(q.Get("proxies"))
+	if err != nil {
+		reply(w, nil, err)
+		return
+	}
+	src, err := s.e.AddSource(q.Get("source"), nil, parse.Options{Format: q.Get("format"), Forwarded: q.Get("forwarded") == "true", Proxies: proxies})
 	if err != nil {
 		reply(w, nil, err)
 		return
