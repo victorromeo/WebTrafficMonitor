@@ -64,6 +64,7 @@ var Catalog = []RuleInfo{
 	{ID: "guessing", Group: "Attacks", Name: "Password guessing", About: "Many login attempts by one address.", Usual: "Issue, critical from 10 times the limit", Limit: "loginAttempts", Unit: in5, Client: true},
 	{ID: "logins", Group: "Attacks", Name: "Surge of login attempts", About: "Many login attempts from many addresses.", Usual: "Issue, critical from 200 a minute", Measure: true, Min: 30, Unit: "attempts " + quiet},
 	{ID: "attacks", Group: "Attacks", Name: "Surge of attack requests", About: "More attack requests than normal across the site, however few each address sends.", Usual: "Issue, critical from 100 a minute", Measure: true, Min: 10, Unit: "requests " + quiet},
+	{ID: "spread", Group: "Attacks", Name: "Attack spread over many addresses", About: "Injection attempts that add up over an hour or a day, from clients that each send too few to be reported. Five times the minimum counts for a day.", Usual: "Issue", Measure: true, Min: spreadMin, Unit: "requests an hour, at least"},
 	{ID: "unreadable", Group: "Attacks", Name: "Unreadable log lines", About: "Lines that do not fit the log format. A visitor may have broken them on purpose, to hide.", Usual: "Risk, issue from 10 a minute"},
 	{ID: "flood", Group: "Attacks", Name: "Request flood", About: "One address sends too many requests. Steady heavy use counts as normal after a few hours, but never above 10 times the limit.", Usual: "Issue, critical from 10 times the limit", Limit: "floodPerMin", Unit: "from one address in 1 minute", Client: true},
 	{ID: "scanning", Group: "Attacks", Name: "Scanning for pages", About: "One address mostly asks for pages that do not exist.", Usual: "Issue", Limit: "notFound", Unit: in5, Client: true},
@@ -90,8 +91,8 @@ var Catalog = []RuleInfo{
 	{ID: "settings", Group: "The monitor itself", Name: "Settings changed", About: "A limit, rule or other setting of the monitor was changed.", Usual: "Risk, critical when changed outside the monitor", Locked: true},
 	{ID: "history", Group: "The monitor itself", Name: "Change history altered", About: "The hash chain is broken.", Usual: "Critical", Locked: true},
 	{ID: "signin", Group: "The monitor itself", Name: "Failed sign-ins to the monitor", About: "Someone keeps trying passwords for this dashboard.", Usual: "Issue", Locked: true},
-	{ID: "log", Group: "The monitor itself", Name: "Log missing, cut short or silent", About: "A followed log cannot be read, lost lines, or has been silent much longer than ever before.", Usual: "Issue"},
-	{ID: "habit", Group: "The monitor itself", Name: "Normal behaviour redefined", About: "The monitor learned that something it used to report is normal now.", Usual: "Risk, more for sensitive pages"},
+	{ID: "log", Group: "The monitor itself", Name: "Log missing, cut short or silent", About: "A followed log cannot be read, lost lines, or has been silent much longer than ever before.", Usual: "Issue", Locked: true},
+	{ID: "habit", Group: "The monitor itself", Name: "Normal behaviour redefined", About: "The monitor learned that something it used to report is normal now.", Usual: "Risk, more for sensitive pages", Locked: true},
 }
 
 // ruleOf turns the key of a request finding into its rule.
@@ -139,6 +140,27 @@ func (s *Settings) tune(a *Alert) bool {
 		a.Severity = sev
 	}
 	return on
+}
+
+// everyPage says whether the pages left out of a rule are the whole site,
+// which is the same as switching the rule off without a reminder.
+func (t Tuning) everyPage() bool {
+	for _, p := range []string{"/q", "/q7/w8", "/z3.php", "/k/v/m.html"} {
+		if !t.excepted(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// tooWideNow explains which rule leaves out every page and did not before.
+func (s *Settings) tooWideNow(was *Settings) error {
+	for _, r := range Catalog {
+		if s.tuning(r.ID).everyPage() && !was.tuning(r.ID).everyPage() {
+			return fmt.Errorf("%s: %s would leave out every page; switch the rule off instead, so that Recommendations can remind you", r.Name, strings.Join(s.tuning(r.ID).Except, ", "))
+		}
+	}
+	return nil
 }
 
 // excepted says whether a page was taken out of a rule.

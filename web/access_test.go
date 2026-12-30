@@ -1,14 +1,18 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"webtrafficmonitor/parse"
 
 	"webtrafficmonitor/engine"
 )
@@ -131,11 +135,31 @@ func TestGuessing(t *testing.T) {
 	if c := (visit{addr: "[2001:db8:1:2::99]", pw: "wrong"}).to(h).Code; c != 429 {
 		t.Error("IPv6 network:", c)
 	}
-	for i := range 100 {
+	for i := range 90 {
 		visit{addr: "198.51.100." + string(rune('0'+i/10)) + string(rune('0'+i%10)), pw: "wrong"}.to(h)
 	}
-	if c := (visit{addr: "192.0.2.1", pw: "wrong"}).to(h).Code; c != 429 {
-		t.Error("from many addresses:", c)
+	// Then someone new has to wait for the answer, but is not locked out.
+	at := time.Now()
+	if c := (visit{addr: "203.0.113.2", pw: "correct horse battery"}).to(h).Code; c != 200 || time.Since(at) > time.Second {
+		t.Error("someone who signed in before:", c, time.Since(at))
+	}
+	if c := (visit{addr: "192.0.2.1", pw: "correct horse battery"}).to(h).Code; c != 200 || time.Since(at) < 2*time.Second {
+		t.Error("someone new, among many guesses:", c, time.Since(at))
+	}
+	var wg sync.WaitGroup
+	var refused atomic.Int32
+	for i := range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if (visit{addr: fmt.Sprintf("192.0.3.%d", i), pw: "wrong"}).to(h).Code == 429 {
+				refused.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := refused.Load(); n < 25 {
+		t.Error("guesses at the same time that were refused:", n)
 	}
 	for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		if l := e.ConfigAlerts(0, 1<<62); len(l) == 1 && strings.Contains(l[0].Title, "failed sign-ins") {
@@ -151,6 +175,42 @@ func TestGuessing(t *testing.T) {
 	}
 	if w := l.wait("x"); w != 15*time.Minute {
 		t.Error("longest wait:", w)
+	}
+}
+
+// Behind a proxy that was named, visitors are told apart and the cookie only
+// travels encrypted. Nobody else can say who they are.
+func TestDashboardBehindProxy(t *testing.T) {
+	nets, _ := parse.ParseProxies("10.0.0.2")
+	h := Handler(opened(t), Options{Password: "correct horse battery", Proxies: parse.NewProxies(nets)})
+	try := func(remote, claim, pw string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "http://mon.example/api/state", nil)
+		r.RemoteAddr = remote + ":1234"
+		r.Header.Set("X-Forwarded-For", claim)
+		r.Header.Set("X-Forwarded-Proto", "https")
+		r.SetBasicAuth("u", pw)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	for range 6 {
+		try("10.0.0.2", "192.0.2.99, 203.0.113.1", "wrong")
+	}
+	if c := try("10.0.0.2", "203.0.113.1", "correct horse battery").Code; c != 429 {
+		t.Error("the one who guessed:", c)
+	}
+	w := try("10.0.0.2", "203.0.113.2", "correct horse battery")
+	if w.Code != 200 || !w.Result().Cookies()[0].Secure {
+		t.Error("another visitor:", w.Code, w.Header())
+	}
+	for i := range 6 {
+		try("198.51.100.7", fmt.Sprintf("192.0.2.%d", i), "wrong")
+	}
+	if c := try("198.51.100.7", "192.0.2.50", "correct horse battery").Code; c != 429 {
+		t.Error("made-up addresses:", c)
+	}
+	if w := try("198.51.100.8", "", "correct horse battery"); w.Result().Cookies()[0].Secure {
+		t.Error("believed a stranger about encryption")
 	}
 }
 

@@ -50,7 +50,7 @@ type facts struct {
 	name, id, parser string
 	minutes          int64 // span of the data
 	req              uint64
-	lat, ua          bool
+	lat, ua, sized   bool
 	lines, skipped   int64
 	bad              string
 	m                *maps
@@ -69,7 +69,7 @@ type facts struct {
 }
 
 func (e *Engine) facts(s *Source, from, to int64) *facts {
-	f := &facts{behind: s.Forwarded, unproxied: s.Unproxied, name: s.Name, id: s.ID, parser: s.Detected, lines: s.Lines, skipped: s.Skipped, bad: s.BadLine, queries: s.Shapes.Seen, numbers: s.Shapes.numbersUnderAttack(), tls: s.Posture.TLS, oldTLS: s.Posture.OldTLS, plain: s.Posture.Plain, asked: s.Stack.asked(s.newest, e.set.Stack), uses: s.Stack.uses(s.newest), methods: s.Posture.usualMethods(), m: newMaps(hourKeys)}
+	f := &facts{sized: s.Stack.Sized, behind: s.Forwarded, unproxied: s.Unproxied, name: s.Name, id: s.ID, parser: s.Detected, lines: s.Lines, skipped: s.Skipped, bad: s.BadLine, queries: s.Shapes.Seen, numbers: s.Shapes.numbersUnderAttack(), tls: s.Posture.TLS, oldTLS: s.Posture.OldTLS, plain: s.Posture.Plain, asked: s.Stack.asked(s.newest, e.set.Stack), uses: s.Stack.uses(s.newest), methods: s.Posture.usualMethods(), m: newMaps(hourKeys)}
 	if s.newest > 0 {
 		f.minutes = (s.newest - s.oldest) / minuteMS
 	}
@@ -211,7 +211,7 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 	formats := []Snippet{
 		{"Nginx", "http { } block, then reload", "log_format monitor '$remote_addr - $remote_user [$time_local] \"$request\" '\n                   '$status $body_bytes_sent \"$http_referer\" '\n                   '\"$http_user_agent\" $request_time tls=$ssl_protocol';\naccess_log /var/log/nginx/access.log monitor;"},
 		{"Apache", "virtual host or main config, then reload (2.4.13 or later)", "LogFormat \"%h %l %u %t \\\"%r\\\" %>s %O \\\"%{Referer}i\\\" \\\"%{User-Agent}i\\\" rt_ms=%{ms}T tls=%{SSL_PROTOCOL}x\" monitor\nCustomLog ${APACHE_LOG_DIR}/access.log monitor"},
-		{"IIS", "IIS Manager, your site, Logging, Select Fields", "Tick: Time Taken (time-taken) and Server Port (s-port)"},
+		{"IIS", "IIS Manager, your site, Logging, Select Fields", "Tick: Bytes Sent (sc-bytes), Time Taken (time-taken) and Server Port (s-port)"},
 	}
 	noTLS := f.tls[parse.TLSNone]+f.tls[parse.TLSOld]+f.tls[parse.TLS12]+f.tls[parse.TLS13] == 0
 	how := "Add it to the end of each log line. The monitor recognises both formats below without further setup, and carries on with the same file."
@@ -224,6 +224,13 @@ func monitorAdvice(f *facts, set *Settings, hook bool, add func(*facts, Advice))
 	} else if noTLS && f.parser != "haproxy" {
 		add(f, Advice{ID: "log-tls", Area: "monitor", Priority: "medium", Title: "Log which encryption each request used",
 			Why: "this log does not say how connections were encrypted, so a fall back to plain HTTP or an outdated protocol cannot be seen.", How: how, Snippets: formats[:2]})
+	}
+	if !f.sized && f.req >= 100 {
+		add(f, Advice{ID: "log-size", Area: "monitor", Priority: "high", Title: "Log how large each answer is",
+			Why: "this log does not say how many bytes were sent. Without that, the monitor cannot tell a leaked file or a successful attack from a page your site sends for every address. It reports more false alarms, and stops after a number of different files.",
+			How: "Add the size to each log line. On IIS it is not among the default fields of older versions.",
+			Snippets: []Snippet{{"Nginx", "log_format", "Add $body_bytes_sent"}, {"Apache", "LogFormat", "Add %O, or %b"},
+				{"IIS", "IIS Manager, your site, Logging, Select Fields", "Tick: Bytes Sent (sc-bytes)"}}})
 	}
 	if !f.ua {
 		add(f, Advice{ID: "log-agent", Area: "monitor", Priority: "medium", Title: "Log the browser and referrer",
@@ -410,7 +417,7 @@ func guardAdvice(set *Settings, seen func(rule string) int64) []Advice {
 	var names, ids []string
 	missed := int64(0)
 	for _, r := range Catalog {
-		if t := set.tuning(r.ID); (t.Off || r.ID == "drop" && !set.DropAlerts) && (r.Group == "Attacks" || r.Group == "Security of the site" || r.Group == "Files on the server" || r.ID == "drop" || r.ID == "log") {
+		if t := set.tuning(r.ID); (t.Off || t.everyPage() || r.ID == "drop" && !set.DropAlerts) && (r.Group == "Attacks" || r.Group == "Security of the site" || r.Group == "Files on the server" || r.ID == "drop" || r.ID == "log") {
 			names, ids = append(names, r.Name), append(ids, r.ID)
 			missed += seen(r.ID)
 		}
@@ -423,6 +430,34 @@ func guardAdvice(set *Settings, seen func(rule string) int64) []Advice {
 		out = append(out, Advice{ID: "rules-off", Area: "monitor", Priority: "high", Pinned: true, Title: "Detection rules are switched off", Why: why,
 			How:   "This switches them on again. To stay silent about less, leave out single pages, or silence a rule for one address.",
 			Apply: map[string]any{"rulesOn": ids}, ApplyTo: "Detection rules"})
+	}
+	// A limit nobody reaches is a rule switched off by another name.
+	names = nil
+	usual, apply := DefaultSettings(), map[string]any{}
+	for _, x := range []struct {
+		key, name  string
+		now, usual int
+	}{{"attackHits", "Attack requests", set.AttackHits, usual.AttackHits}, {"slowHits", "Attack requests in a day", set.SlowHits, usual.SlowHits}, {"loginAttempts", "Password guessing", set.LoginAttempts, usual.LoginAttempts},
+		{"notFound", "Scanning for pages", set.NotFound, usual.NotFound}, {"oddQueries", "Unusual query", set.OddQueries, usual.OddQueries}, {"oddMethods", "Unusual method", set.OddMethods, usual.OddMethods}, {"wrongTech", "Technology mismatch", set.WrongTech, usual.WrongTech}} {
+		if x.now >= 10*x.usual {
+			names = append(names, fmt.Sprintf("%s: %d, usually %d", x.name, x.now, x.usual))
+			apply[x.key] = x.usual
+		}
+	}
+	var mins []string
+	for _, r := range Catalog {
+		if v := set.tuning(r.ID).Min; r.Measure && r.Group == "Attacks" && v >= 10*r.Min {
+			names = append(names, fmt.Sprintf("%s: %s, usually %s", r.Name, num(v), num(r.Min)))
+			mins = append(mins, r.ID)
+		}
+	}
+	if len(mins) > 0 {
+		apply["minsOff"] = mins
+	}
+	if len(names) > 0 {
+		out = append(out, Advice{ID: "limits-high", Area: "monitor", Priority: "high", Pinned: true, Title: "Limits are so high that attacks go unreported", Why: "these limits are at least ten times the usual ones. " + strings.Join(names, "; ") + ".",
+			How:   "This puts back the usual limits. If one kind of alert is a nuisance, silence it for one address, or leave out single pages.",
+			Apply: apply, ApplyTo: "Detection rules"})
 	}
 	var wide []string
 	for _, x := range set.TrustedIPs {
@@ -805,6 +840,25 @@ func (e *Engine) ApplyAdvice(id string, hook bool) error {
 				s.MinRequests = v.(int)
 			case "loginAttempts":
 				s.LoginAttempts = v.(int)
+			case "attackHits":
+				s.AttackHits = v.(int)
+			case "slowHits":
+				s.SlowHits = v.(int)
+			case "notFound":
+				s.NotFound = v.(int)
+			case "oddQueries":
+				s.OddQueries = v.(int)
+			case "oddMethods":
+				s.OddMethods = v.(int)
+			case "wrongTech":
+				s.WrongTech = v.(int)
+			case "minsOff":
+				s.Tuning = maps0(s.Tuning)
+				for _, id := range v.([]string) {
+					t := s.Tuning[id]
+					t.Min = 0
+					s.Tuning[id] = t
+				}
 			case "sensitivity":
 				s.Sensitivity = v.(string)
 			case "addRule":
@@ -825,6 +879,9 @@ func (e *Engine) ApplyAdvice(id string, hook bool) error {
 					}
 					t := s.Tuning[id]
 					t.Off = false
+					if t.everyPage() {
+						t.Except = nil
+					}
 					s.Tuning[id] = t
 				}
 			}

@@ -22,10 +22,12 @@ type Record struct {
 	UA        string
 	User      string
 	Threat    Threat // set by Classify
+	Weak      bool   // the signs of SQL injection also occur in ordinary filters; not stored
 	Asked     string // technologies that do not fit the site; not stored
 	Note      string // why the query is unusual
 	Change    string // which security habit the request breaks
 	TLS       TLS
+	Unsized   bool   // the log does not say how large answers are
 	Unproxied bool   // the forwarded address was ignored, because it did not come from a known proxy
 	forwarded string // X-Forwarded-For, until the address of the connection is known
 }
@@ -90,21 +92,22 @@ func splitURI(r *Record, uri string) {
 	}
 }
 
+// Invalid is the method of what cannot be a request at all.
+const Invalid = "INVALID"
+
 // splitRequest handles `GET /path HTTP/1.1` and the garbage scanners send.
 func splitRequest(r *Record, req string) {
 	i := strings.IndexByte(req, ' ')
-	if i <= 0 || i > 16 || !isMethod(req[:i]) {
-		r.Method = "INVALID"
-		if len(req) > 200 {
-			req = req[:200]
-		}
+	if i <= 0 || !(i <= 16 && isMethod(req[:i])) && !(isToken(req[:i]) && isTarget(req[i+1:])) {
+		// Classify shortens it, after looking at all of it.
+		r.Method = Invalid
 		r.Path = req
 		if r.Path == "" || r.Path == "-" {
 			r.Path = "(empty request)"
 		}
 		return
 	}
-	r.Method = req[:i]
+	r.Method = req[:min(i, 32)]
 	uri := req[i+1:]
 	if j := strings.LastIndex(uri, " HTTP/"); j >= 0 {
 		uri = uri[:j]
@@ -119,6 +122,23 @@ func isMethod(s string) bool {
 		}
 	}
 	return s != "" && s != "-"
+}
+
+// isToken says whether s could be a method of any kind. Some servers pass on
+// what they do not know, such as "get", and the page behind it still runs.
+func isToken(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// isTarget says whether s starts like the address of a request.
+func isTarget(s string) bool {
+	return strings.HasPrefix(s, "/") || len(s) > 8 && strings.Contains(s[:9], "://")
 }
 
 func dash(s string) string {

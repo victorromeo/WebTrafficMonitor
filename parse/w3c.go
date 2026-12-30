@@ -53,7 +53,8 @@ func (p *W3C) Parse(line string, r *Record) bool {
 		return false
 	}
 	r.Status = st
-	r.Bytes = atoi64(get("sc-bytes"))
+	_, sized := p.idx["sc-bytes"]
+	r.Bytes, r.Unsized = atoi64(get("sc-bytes")), !sized
 	if v := get("time-taken"); v != "" {
 		r.LatencyUS = atoi64(v) * 1000
 	}

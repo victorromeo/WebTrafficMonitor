@@ -30,7 +30,7 @@ import (
 	"webtrafficmonitor/web"
 )
 
-var version = "1.5.0"
+var version = "1.6.0"
 
 const usage = `Web Traffic Monitor: an offline monitor for web server logs.
 
@@ -284,6 +284,7 @@ func serve(args []string, isDemo bool) error {
 	viewf := fl.String("viewer-password-file", "", "file with a second password, for people who may look but not change anything")
 	noKey := fl.Bool("no-key", false, "let every user and program of this computer open the dashboard, without a key")
 	plain := fl.Bool("allow-http", false, "serve other computers without -tls-cert, for example behind a proxy that adds encryption")
+	front := fl.String("dashboard-proxy", "", "addresses of the proxies in front of the dashboard itself, separated by commas; their X-Forwarded-For and X-Forwarded-Proto are believed")
 	var folders list
 	fl.Var(&folders, "allow-folder", "folder the dashboard may read logs and configuration from when other computers can reach it; can be repeated. The folders of -follow, -watch-config and -watch-app are always included")
 	maxGB := fl.Int64("max-import", 20, "largest log file to read, in GB after unpacking")
@@ -296,6 +297,10 @@ func serve(args []string, isDemo bool) error {
 	proxies, err := parse.ParseProxies(*prox)
 	if err != nil {
 		return err
+	}
+	fronts, err := parse.ParseProxies(*front)
+	if err != nil {
+		return fmt.Errorf("-dashboard-proxy: %w", err)
 	}
 	if fl.NArg() > 0 {
 		return fmt.Errorf("unexpected %q; use -follow for log files", fl.Arg(0))
@@ -368,7 +373,7 @@ func serve(args []string, isDemo bool) error {
 	if err := os.MkdirAll(*data, 0o700); err != nil {
 		return err
 	}
-	alerts := make(chan *engine.Alert, 200)
+	alerts := make(chan *engine.Alert, 1000)
 	e, err := engine.Open(*data, func(a *engine.Alert) {
 		select {
 		case alerts <- a:
@@ -418,7 +423,7 @@ func serve(args []string, isDemo bool) error {
 			return fmt.Errorf("-watch-app %s: %w", p, err)
 		}
 	}
-	o := web.Options{Password: pw, Viewer: vpw, Hook: *hook != "", Demo: isDemo, Version: version, TLS: *cert != ""}
+	o := web.Options{Password: pw, Viewer: vpw, Hook: *hook != "", Demo: isDemo, Version: version, TLS: *cert != "", Proxies: parse.NewProxies(fronts)}
 	if o.Secret, err = web.AccessKey(*data); err != nil {
 		e.Close()
 		return err
@@ -492,8 +497,22 @@ func terminal(f *os.File) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-// deliver writes alerts to a file and hands them to the user's program.
+// deliver writes alerts to a file and hands them to the user's program. The
+// program has a queue of its own, so a slow one holds up nothing else.
 func deliver(in <-chan *engine.Alert, file, hook string) {
+	type item struct {
+		a      *engine.Alert
+		b      []byte
+		missed int
+	}
+	queue, done := make(chan item, 200), make(chan struct{})
+	go func() {
+		defer close(done)
+		for x := range queue {
+			runHook(hook, x.a, x.b, x.missed)
+		}
+	}()
+	missed := 0
 	for a := range in {
 		b, _ := json.Marshal(a)
 		if f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err != nil {
@@ -506,15 +525,28 @@ func deliver(in <-chan *engine.Alert, file, hook string) {
 		if hook == "" {
 			continue
 		}
-		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		// No shell is involved: text from logs only travels as data.
-		x := exec.CommandContext(c, hook)
-		x.Stdin = strings.NewReader(string(b))
-		x.Env = append(os.Environ(), "WTM_TITLE="+clean(a.Title), "WTM_SEVERITY="+a.Severity, "WTM_SOURCE="+clean(a.SourceName))
-		if out, err := x.CombinedOutput(); err != nil {
-			warn(fmt.Sprintf("the alert program failed: %v %s", err, clean(string(out))))
+		select {
+		case queue <- item{a, b, missed}:
+			missed = 0
+		default:
+			missed++
+			warn(fmt.Sprintf("the alert program is too slow: %d alerts were not given to it, and are only in %s", missed, file))
 		}
-		cancel()
+	}
+	close(queue)
+	<-done
+}
+
+func runHook(hook string, a *engine.Alert, b []byte, missed int) {
+	c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// No shell is involved: text from logs only travels as data.
+	x := exec.CommandContext(c, hook)
+	x.WaitDelay = time.Second // for what the program may have left running
+	x.Stdin = strings.NewReader(string(b))
+	x.Env = append(os.Environ(), "WTM_TITLE="+clean(a.Title), "WTM_SEVERITY="+a.Severity, "WTM_SOURCE="+clean(a.SourceName), fmt.Sprint("WTM_MISSED=", missed))
+	if out, err := x.CombinedOutput(); err != nil {
+		warn(fmt.Sprintf("the alert program failed: %v %s", err, clean(string(out))))
 	}
 }
 

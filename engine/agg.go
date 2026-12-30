@@ -28,6 +28,17 @@ const (
 	latRatio = 1.22
 )
 
+// Attacks that need no second try, by what they are.
+const (
+	landSQL = iota
+	landFile
+	landCommand
+	landHalf // a command injection answered with an error or a redirect
+	nLand
+)
+
+var landKinds = [nLand]parse.Threat{parse.SQLi, parse.Traversal, parse.RCE, parse.RCE}
+
 // IPStat is what one client did in a period.
 type IPStat struct {
 	Req, E4, N404, E5, Login uint32
@@ -38,15 +49,17 @@ type IPStat struct {
 	OKSize                   int64  // size of the first such answer
 	OKVaries                 bool   // whether later sizes differed
 	Bot                      bool
-	Sample                   string       // the first attack request
-	OKSample                 string       // the first one answered with 2xx
-	Landed                   uint32       // command or code injections answered with success
-	Spared                   uint32       // requests with findings on pages the user excepted
-	OKWhat                   parse.Threat // which kinds of attack were answered with 2xx
-	Verbs                    string       // unusual methods it used
-	Asked                    string       // technologies it asked for that the site does not use
-	AskedFor                 string       // the first such path
-	OddNote                  string       // the first unusual query and why
+	Sample                   string        // the first attack request
+	OKSample                 string        // the first one answered with 2xx
+	OKPage                   uint32        // the page of the first one
+	OKPages                  bool          // whether others were about another page
+	Landed                   [nLand]uint32 // attacks of which one is enough
+	Spared                   uint32        // requests with findings on pages the user excepted
+	OKWhat                   parse.Threat  // which kinds of attack were answered with 2xx
+	Verbs                    string        // unusual methods it used
+	Asked                    string        // technologies it asked for that the site does not use
+	AskedFor                 string        // the first such path
+	OddNote                  string        // the first unusual query and why
 }
 
 // Attacks is the number of attack category hits.
@@ -70,13 +83,16 @@ func (s *IPStat) merge(o *IPStat) {
 	}
 	if o.AttackOK > 0 {
 		if s.AttackOK == 0 {
-			s.OKSize, s.OKVaries, s.OKSample = o.OKSize, o.OKVaries, o.OKSample
-		} else if o.OKVaries || o.OKSize != s.OKSize {
-			s.OKVaries = true
+			s.OKSize, s.OKVaries, s.OKSample, s.OKPage, s.OKPages = o.OKSize, o.OKVaries, o.OKSample, o.OKPage, o.OKPages
+		} else {
+			s.OKVaries = s.OKVaries || o.OKVaries || o.OKSize != s.OKSize
+			s.OKPages = s.OKPages || o.OKPages || o.OKPage != s.OKPage
 		}
 		s.AttackOK += o.AttackOK
 	}
-	s.Landed += o.Landed
+	for i := range s.Landed {
+		s.Landed[i] += o.Landed[i]
+	}
 	s.Spared += o.Spared
 	s.OKWhat |= o.OKWhat
 	s.Bot = s.Bot || o.Bot
@@ -131,6 +147,7 @@ func (s *PathStat) merge(o *PathStat) {
 const (
 	sizeHead  = -1 // a HEAD request, which sends no content
 	sizePart  = -2 // a part of the file, whose size the visitor chose
+	sizeNone  = -3 // the log does not say
 	manySizes = 6
 )
 
@@ -142,6 +159,8 @@ func okSize(r *parse.Record) int64 {
 		return sizePart
 	case r.Method == "HEAD":
 		return sizeHead
+	case r.Threat&parse.Unsized != 0:
+		return sizeNone
 	}
 	return r.Bytes
 }
@@ -348,7 +367,7 @@ func (m *maps) add(r *parse.Record, agent string) {
 			s.OddNote = clip(fullURI(r), 160) + " (" + r.Note + ")"
 		}
 	}
-	if r.Threat>>parse.Spared != 0 && r.Threat&flaggable == 0 {
+	if r.Threat>>parse.Spared&flaggable != 0 && r.Threat&flaggable == 0 {
 		s.Spared++
 	}
 	if r.Threat&parse.Attack != 0 {
@@ -360,16 +379,28 @@ func (m *maps) add(r *parse.Record, agent string) {
 		if s.Sample == "" {
 			s.Sample = strings.Clone(clip(fullURI(r), 200))
 		}
+		if r.Threat&parse.Half != 0 {
+			s.Landed[landHalf]++
+		}
 		if ok {
+			page := uint32(hash64(parse.PageName(r.Path)))
 			if s.AttackOK == 0 {
-				s.OKSize, s.OKSample = r.Bytes, strings.Clone(clip(fullURI(r), 200))
-			} else if s.OKSize != r.Bytes {
-				s.OKVaries = true
+				s.OKSize, s.OKSample, s.OKPage = r.Bytes, strings.Clone(clip(fullURI(r), 200)), page
+			} else {
+				s.OKVaries = s.OKVaries || s.OKSize != r.Bytes
+				s.OKPages = s.OKPages || s.OKPage != page
+			}
+			if r.Threat&parse.Unsized != 0 {
+				s.OKVaries = true // nobody can say that they were the same
 			}
 			s.AttackOK++
 			s.OKWhat |= r.Threat & parse.Attack
 			if r.Threat&parse.Landed != 0 {
-				s.Landed++
+				for i, k := range landKinds[:landHalf] {
+					if r.Threat&k != 0 {
+						s.Landed[i]++
+					}
+				}
 			}
 		}
 	}

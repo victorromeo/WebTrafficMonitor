@@ -20,12 +20,17 @@ const (
 	Bot
 	Secret // a password or token travelled in the URL
 	Alien  // asks for a technology this site does not use
-	Landed // a command or code injection that the server answered with success
+	Landed // an injection or a file read that the server answered with success
+	Half   // a command injection answered with an error or a redirect, after which it can still have run
 )
 
 // Spared is how far a finding is moved up when the user excepted the page
 // from its rule: it raises nothing, but it is still on record.
 const Spared = 16
+
+// Unsized means that nobody knows how large the answer was. It lies beyond
+// the findings that can be spared.
+const Unsized Threat = 1 << 30
 
 // Attack is the mask of categories that mean hostile intent.
 const Attack = SQLi | XSS | Traversal | RCE | Probe | Tool
@@ -101,13 +106,17 @@ func Classify(r *Record) {
 	if r.Query != "" {
 		raw = r.Path + "?" + r.Query
 	}
-	s := normalise(raw)
+	s, broken := normaliseLines(raw)
 	path := s
 	if i := strings.IndexByte(s, '?'); i >= 0 {
 		path = s[:i]
 	}
 	t := match(s, r.Query != "" || strings.ContainsAny(raw, "%'<(;`\\$&|{*") || strings.Contains(raw, ".."))
-	if isProbe(path) {
+	if t&RCE == 0 && commandHidden(s, broken) {
+		t |= RCE
+	}
+	r.Weak = t&SQLi != 0 && strings.Contains(s, "$") && operatorsOnly(s)
+	if isProbe(path) || strings.Contains(s, "{__schema") || strings.Contains(s, "{ __schema") {
 		t |= Probe
 	}
 	if ua := r.UA; ua != "" {
@@ -121,7 +130,8 @@ func Classify(r *Record) {
 	} else {
 		t |= Bot
 	}
-	t |= matchHeader(r.Referer)
+	// Servers log the user name a browser sent, checked or not.
+	t |= matchHeader(r.Referer) | matchHeader(r.User) | matchHeader(r.Host)
 	hidden := false
 	if r.Method == Unreadable {
 		r.Query = MaskText(r.Query)
@@ -130,10 +140,16 @@ func Classify(r *Record) {
 			t |= Secret
 		}
 	}
-	if r.Status == 401 || (r.Method == "POST" || hidden) && isLogin(path) {
+	if r.Status == 401 || (strings.EqualFold(r.Method, "POST") || hidden) && isLogin(path) {
 		t |= Login
 	}
-	r.Path = maskPath(r.Path)
+	if r.Method == Invalid {
+		if r.Path = MaskText(r.Path); len(r.Path) > 1000 {
+			r.Path = r.Path[:1000]
+		}
+	} else {
+		r.Path = maskPath(r.Path)
+	}
 	r.Referer = maskURL(r.Referer)
 	r.Threat = t
 }

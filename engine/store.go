@@ -115,6 +115,7 @@ type Engine struct {
 	chainHead  chainHead
 	geoStamp   string // the installed file last read
 	geoFixed   bool   // set by the demo
+	prodStamp  string // the file with further attacks last read
 	Warn       func(string)
 }
 
@@ -158,6 +159,7 @@ func Open(dir string, onAlert func(*Alert), warn func(string)) (*Engine, error) 
 	}
 	e.sealer = e.sealing()
 	e.reloadCountries()
+	e.reloadProducts()
 	e.reloadLists(false)
 	e.white = e.set.trusted()
 	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
@@ -210,7 +212,7 @@ func (e *Engine) rollPath(s *Source, h int64) string {
 	return filepath.Join(e.srcDir(s), fmt.Sprintf("%d.roll", h))
 }
 
-const rollVersion = 5
+const rollVersion = 6
 
 type rollup struct {
 	Version int
@@ -469,8 +471,14 @@ func (e *Engine) add(s *Source, r *parse.Record, agent string) {
 	}
 	h := e.hourFor(s, r.Time/hourMS)
 	e.set.spare(r)
+	s.Stack.Sized = s.Stack.Sized || r.Bytes > 0
+	if r.Unsized || !s.Stack.Sized {
+		r.Threat |= parse.Unsized
+	}
 	if s.Stack.landed(r) {
 		r.Threat |= parse.Landed
+	} else if s.Stack.half(r) {
+		r.Threat |= parse.Half
 	}
 	e.suspect(r.IP, r.Time/hourMS, r.Threat)
 	h.add(r, agent, e.sealer)
@@ -583,6 +591,7 @@ func (e *Engine) housekeeping() {
 		}
 		if n%10 == 0 {
 			e.reloadCountries()
+			e.reloadProducts()
 			e.checkLists(n%60 == 0)
 			if err := e.Checkpoint(); err != nil {
 				e.Warn("could not save progress: " + err.Error())
@@ -632,6 +641,10 @@ func (e *Engine) SetSettings(s Settings) error {
 
 func (e *Engine) saveSettings(s Settings) error {
 	if err := s.Validate(); err != nil {
+		return err
+	}
+	was := e.Settings()
+	if err := s.tooWideNow(&was); err != nil {
 		return err
 	}
 	e.saveMu.Lock()

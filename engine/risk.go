@@ -233,7 +233,7 @@ func (r *rater) level(ip string, what parse.Threat, at int64) int {
 
 // ignored says whether something was found that the settings silence.
 func (r *rater) ignored(what parse.Threat) bool {
-	return what>>parse.Spared != 0 || what&flaggable&^r.mask != 0
+	return what>>parse.Spared&flaggable != 0 || what&flaggable&^r.mask != 0
 }
 
 func (r *rater) near(p *person, at int64) bool {

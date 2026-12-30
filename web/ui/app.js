@@ -664,7 +664,7 @@ async function configsView(d) {
 }
 
 // ---- settings ----
-const NUMS = [['attackHits', 'Attack requests', 'From one address in 5 minutes. The attack rules share this limit. One successful command injection is always reported.'], ['slowHits', 'Attack requests in a day', 'From one address in 24 hours, for attackers who take their time.'], ['suspectHours', 'Hours an address stays suspect', 'Its ordinary requests this long before and after suspicious ones are rated potentially suspicious. 0 means the same hour only.'], ['retentionDays', 'Days to keep', 'Older traffic is deleted from the monitor. Your log files are not touched.']];
+const NUMS = [['attackHits', 'Attack requests', 'From one address in 5 minutes. The attack rules share this limit. One injection or file read that got an answer is always reported.'], ['slowHits', 'Attack requests in a day', 'From one address in 24 hours, for attackers who take their time.'], ['suspectHours', 'Hours an address stays suspect', 'Its ordinary requests this long before and after suspicious ones are rated potentially suspicious. 0 means the same hour only.'], ['retentionDays', 'Days to keep', 'Older traffic is deleted from the monitor. Your log files are not touched.']];
 const MNAMES = { requests: 'Requests a minute', visitors: 'Visitors a minute', bytes: 'MB sent a minute', error4_pct: '4xx, % of requests', error5_pct: '5xx, % of requests', p95_ms: 'Response time, 95th pct. (ms)', logins: 'Login attempts a minute', attacks: 'Attack requests a minute', odd_queries: 'Unusual queries a minute', wrong_tech: 'Technology mismatches a minute', nonget_pct: 'Not GET, % of requests' };
 async function settingsView(p) {
   S = await api('state');

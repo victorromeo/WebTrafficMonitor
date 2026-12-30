@@ -155,7 +155,7 @@ func TestAttacksAreReported(t *testing.T) {
 		}, nil},
 		{"web shell", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", "/wso.php", 200, 512, "") }, []string{"critical Possible web shell"}},
 
-		{"one command injection that worked", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", command, 200, 900, "") }, []string{"critical Command or code injection from " + bad}},
+		{"one command injection that worked", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", command, 200, 900, "") }, []string{"critical Command or code injection"}},
 		{"one command injection that was refused", nil, parse.Options{}, func(g traffic) { g.add(100, 5, bad, "-", "GET", command, 403, 900, "") }, nil},
 		{"slow attack", nil, parse.Options{}, func(g traffic) {
 			for i := range 30 {
@@ -165,7 +165,7 @@ func TestAttacksAreReported(t *testing.T) {
 		{"attack from many addresses", nil, parse.Options{}, func(g traffic) {
 			for i := range 200 {
 				k := i % 100
-				g.add(100+i/20, i%20, fmt.Sprintf("%d.%d.9.9", 60+k/50, k), "-", "GET", union, 200, 900+i, "")
+				g.add(100+i/20, i%20, fmt.Sprintf("%d.%d.9.9", 60+k/50, k), "-", "GET", union, 403, 900+i, "")
 			}
 		}, []string{"warning Surge of attack requests"}},
 
@@ -194,7 +194,7 @@ func TestAttacksAreReported(t *testing.T) {
 			if len(c.want) == 0 && slices.ContainsFunc(al, func(a Alert) bool { return a.Severity != "info" }) {
 				t.Errorf("false alarm: %q", got)
 			}
-			if len(al) > 5 {
+			if len(al) > 6 {
 				t.Errorf("%d alerts for one incident: %q", len(al), got)
 			}
 		})
