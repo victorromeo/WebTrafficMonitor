@@ -18,6 +18,12 @@ func TestSecretsAreHidden(t *testing.T) {
 		{"/a?z=" + jwt, "/a?z=[hidden " + itoa(len(jwt)) + "]"},
 		{"/reset/a81bc81b9c4e", "/reset/[hidden]"},
 		{"/s/" + rnd + "/x", "/s/[hidden]/x"},
+		{"/a?passwort=geheim12&mot_de_passe=secret12", "/a?passwort=[hidden]&mot_de_passe=[hidden]"},
+		{"/a?refresh=abcd1234efgh&SAMLart=AAQAAMh48", "/a?refresh=[hidden]&SAMLart=[hidden]"},
+		{"/pay?n=4111111111111111&card=4111111111111111", "/pay?n=[hidden]&card=[hidden]"},
+		{"/a?q=1;password=hunter22", "/a?q=1;password=[hidden]"},
+		{"/a?data=%7B%22password%22%3A%22hunter22%22%7D", "/a?data=%7B%22password%22%3A%22[hidden]%22%7D"},
+		{"/bot123456:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/send", "/[hidden]/send"},
 		// ordinary values stay readable
 		{"/p?country_code=AU&sort_key=name&page=2", "/p?country_code=AU&sort_key=name&page=2"},
 		{"/p?q=the+quick+brown+fox+jumps+over+the+lazy+dog", "/p?q=the+quick+brown+fox+jumps+over+the+lazy+dog"},

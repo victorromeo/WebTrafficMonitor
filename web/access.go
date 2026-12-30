@@ -34,7 +34,8 @@ const (
 	cookieName = "wtm"
 	cookieDays = 30
 	freeTries  = 5   // wrong passwords before an address has to wait
-	allTries   = 100 // in a minute, from everywhere together
+	allTries   = 100 // in a minute, from everywhere together, before attempts are slowed down
+	slowPlaces = 20  // attempts that may wait at the same time
 	tellTries  = 10  // wrong passwords before the user is told
 	onceTime   = 2 * time.Minute
 )
@@ -106,9 +107,14 @@ func (s *server) sign(role int, until int64) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (s *server) remember(w http.ResponseWriter, role int) {
+func (s *server) remember(w http.ResponseWriter, r *http.Request, role int) {
 	until := time.Now().Add(cookieDays * 24 * time.Hour).Unix()
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: fmt.Sprintf("%d.%d.%s", role, until, s.sign(role, until)), Path: "/", MaxAge: cookieDays * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.o.TLS})
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: fmt.Sprintf("%d.%d.%s", role, until, s.sign(role, until)), Path: "/", MaxAge: cookieDays * 24 * 3600, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: s.encrypted(r)})
+}
+
+// encrypted says whether the browser's connection is, here or in a proxy.
+func (s *server) encrypted(r *http.Request) bool {
+	return s.o.TLS || s.o.Proxies.Knows(host(r)) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
 func (s *server) remembered(r *http.Request) int {
@@ -137,6 +143,7 @@ type tries struct {
 type limiter struct {
 	mu     sync.Mutex
 	by     map[string]*tries
+	good   map[string]time.Time // who signed in, and when
 	minute time.Time
 	all    int // in this minute
 	since  time.Time
@@ -145,11 +152,20 @@ type limiter struct {
 	now    func() time.Time
 }
 
-// from is who an attempt is counted against: an address, or an IPv6 network.
-func from(r *http.Request) string {
+// host is the other end of the connection.
+func host(r *http.Request) string {
 	h, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		h = r.RemoteAddr
+		return r.RemoteAddr
+	}
+	return h
+}
+
+// from is who an attempt is counted against: an address, or an IPv6 network.
+func (s *server) from(r *http.Request) string {
+	h := host(r)
+	if s.o.Proxies != nil {
+		h = s.o.Proxies.Visitor(h, strings.Join(r.Header.Values("X-Forwarded-For"), ","))
 	}
 	a, err := netip.ParseAddr(h)
 	if err != nil {
@@ -171,10 +187,16 @@ func (l *limiter) wait(who string) time.Duration {
 	if t := l.by[who]; t != nil {
 		w = t.until.Sub(now)
 	}
-	if now.Sub(l.minute) < time.Minute && l.all >= allTries {
-		w = max(w, time.Minute-now.Sub(l.minute))
-	}
 	return max(w, 0)
+}
+
+// busy says whether so many wrong passwords come in, from everywhere, that
+// someone new has to be slowed down. Whoever signed in before is not.
+func (l *limiter) busy(who string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	return now.Sub(l.minute) < time.Minute && l.all >= allTries && now.Sub(l.good[who]) > cookieDays*24*time.Hour
 }
 
 // fail counts a wrong password. It returns how many there were lately if it
@@ -226,6 +248,10 @@ func (l *limiter) fail(who string) int {
 func (l *limiter) forget(who string) {
 	l.mu.Lock()
 	delete(l.by, who)
+	if l.good == nil || len(l.good) >= 10_000 {
+		l.good = map[string]time.Time{}
+	}
+	l.good[who] = l.now()
 	l.mu.Unlock()
 }
 
@@ -237,7 +263,7 @@ func (s *server) enter(w http.ResponseWriter, r *http.Request) int {
 	}
 	if k := r.URL.Query().Get("key"); k != "" && r.Method == http.MethodGet && r.URL.Path == "/" {
 		if s.o.Key != "" && same(k, s.o.Key) || s.useOnce(k) {
-			s.remember(w, owner)
+			s.remember(w, r, owner)
 			http.Redirect(w, r, "/", http.StatusSeeOther) // so the key does not stay in the address bar
 			return nobody
 		}
@@ -245,16 +271,30 @@ func (s *server) enter(w http.ResponseWriter, r *http.Request) int {
 	if role := s.remembered(r); role != nobody {
 		return role
 	}
-	who := from(r)
+	who := s.from(r)
 	if _, p, ok := r.BasicAuth(); ok {
-		if d := s.tries.wait(who); d > 0 {
+		d := s.tries.wait(who)
+		if d == 0 && s.tries.busy(who) {
+			select {
+			case s.slow <- struct{}{}:
+				select {
+				case <-time.After(s.pause):
+				case <-r.Context().Done():
+				}
+				<-s.slow
+				d = s.tries.wait(who) // others of the same address may have failed by now
+			default:
+				d = s.pause
+			}
+		}
+		if d > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(int(d/time.Second)+1))
 			http.Error(w, "Too many wrong passwords. Try again in a while.", http.StatusTooManyRequests)
 			return nobody
 		}
 		if role := s.role(p); role != nobody {
 			s.tries.forget(who)
-			s.remember(w, role)
+			s.remember(w, r, role)
 			return role
 		}
 		if n := s.tries.fail(who); n > 0 {

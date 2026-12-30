@@ -63,6 +63,27 @@ func (p *Proxies) visitor(r *Record, header string) {
 	}
 }
 
+// NewProxies are the machines in these ranges, and no others.
+func NewProxies(nets []netip.Prefix) *Proxies {
+	if len(nets) == 0 {
+		return nil
+	}
+	return &Proxies{nets}
+}
+
+// Knows says whether an address belongs to one of the proxies.
+func (p *Proxies) Knows(ip string) bool {
+	a, err := netip.ParseAddr(ip)
+	return p != nil && err == nil && p.known(a.Unmap().WithZone(""))
+}
+
+// Visitor is who a connection from ip was made for, going by the header.
+func (p *Proxies) Visitor(ip, header string) string {
+	r := Record{IP: ip}
+	p.visitor(&r, header)
+	return r.IP
+}
+
 // Plain undoes percent-encoding, upper case and other disguises in a path.
 func Plain(path string) string { return normalise(path) }
 

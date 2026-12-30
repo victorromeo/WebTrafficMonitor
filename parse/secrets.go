@@ -2,6 +2,7 @@ package parse
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -14,7 +15,7 @@ const hidden = "[hidden]"
 // Hidden says whether a value was hidden. For one that was hidden because it
 // is long and random, and not because of its name, n is its length.
 func Hidden(v string) (n int, ok bool) {
-	if v == hidden {
+	if v == hidden || strings.HasPrefix(v, "[hidden: ") {
 		return 0, true
 	}
 	if s, found := strings.CutPrefix(v, "[hidden "); found {
@@ -34,18 +35,26 @@ var secretWords = map[string]bool{}
 
 func init() {
 	for _, w := range strings.Fields(`password passwd passphrase passcode pwd pass pw token secret apikey session sessionid sessid sid phpsessid jsessionid
-		auth authorization bearer jwt signature sig otp totp credential credentials creds nonce csrf xsrf ticket assertion samlresponse samlrequest`) {
+		auth authorization bearer refresh samlart
+		passwort kennwort passwoord wachtwoord contrasena motdepasse passe senha parola haslo losenord adgangskode salasana sifre jwt signature sig otp totp credential credentials creds nonce csrf xsrf ticket assertion samlresponse samlrequest`) {
 		secretWords[w] = true
 	}
 }
+
+// The word for password where it is not written in plain letters.
+var foreignNames = []string{"contraseña", "contrase\xf1a", "hasło", "lösenord", "şifre", "пароль", "密码", "密碼", "パスワード", "비밀번호"}
 
 // secretName says whether a parameter's name promises a secret. It looks at
 // the words in the name: reset_token, X-Amz-Signature, newPassword.
 func secretName(k string) bool {
 	k = unescape(k)
-	switch strings.ToLower(k) {
+	switch low := strings.ToLower(k); low {
 	case "code", "key", "pin":
 		return true
+	default:
+		if containsAny(low, foreignNames) {
+			return true
+		}
 	}
 	var words []string
 	var w []byte
@@ -140,10 +149,97 @@ func maskValue(k, v string) string {
 		return v
 	}
 	if secretName(k) {
+		// What somebody did to a value matters more than a code or key that
+		// was used up long ago. A password stays hidden, but not the attack.
+		if what := hiddenAttack(v); what != "" {
+			if strong(k) {
+				return "[hidden: " + what + "]"
+			}
+			return v
+		}
 		return hidden
 	}
 	if random(v) {
 		return fmt.Sprintf("[hidden %d]", len(v))
+	}
+	if card(v) {
+		return hidden
+	}
+	return maskInside(v)
+}
+
+// hiddenAttack names the kind of attack in a value, or returns "".
+func hiddenAttack(v string) string {
+	s, broken := normaliseLines("/?x=" + v)
+	t := match(s, true)
+	if commandHidden(s, broken) {
+		t |= RCE
+	}
+	for _, n := range ThreatNames {
+		if t&Attack&n.T != 0 {
+			return strings.ToLower(n.Name[:1]) + n.Name[1:]
+		}
+	}
+	return ""
+}
+
+// card says whether a value is the number of a payment card: the usual first
+// digits and length, and the right check digit.
+func card(v string) bool {
+	if len(v) < 14 || len(v) > 23 || v[0] < '2' || v[0] > '6' {
+		return false
+	}
+	n, sum := 0, 0
+	for i := len(v) - 1; i >= 0; i-- {
+		c := v[i]
+		if c == '-' || c == '+' || c == ' ' {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		d := int(c - '0')
+		if n%2 == 1 {
+			if d *= 2; d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+		n++
+	}
+	if sum%10 != 0 {
+		return false
+	}
+	switch v[0] {
+	case '4':
+		return n == 16
+	case '3':
+		return n == 15 && (v[1] == '4' || v[1] == '7')
+	case '5':
+		return n == 16 && v[1] >= '1' && v[1] <= '5'
+	case '2':
+		return n == 16 && v[1] >= '2' && v[1] <= '7'
+	}
+	return n == 16 && (strings.HasPrefix(v, "6011") || v[1] == '5')
+}
+
+// A name and its value inside a value: JSON, or parameters separated by ;
+var (
+	inJSON = regexp.MustCompile(`(?i)((?:%22|\\?")([a-z0-9_\-]{2,40})(?:%22|\\?")(?:%20|\+| )*(?:%3a|:)(?:%20|\+| )*(?:%22|\\?"))((?:[^%"\\]|%[013-9a-f][0-9a-f]|%2[013-9a-f])+)`)
+	inList = regexp.MustCompile(`(?i)((?:;|%3b)([a-z0-9_\-]{2,40})=)([^;&%]{4,})`)
+)
+
+func maskInside(v string) string {
+	for _, re := range []*regexp.Regexp{inJSON, inList} {
+		if len(v) < 8 || !strings.ContainsAny(v, `%";`) {
+			break
+		}
+		v = re.ReplaceAllStringFunc(v, func(x string) string {
+			if m := re.FindStringSubmatch(x); secretName(m[2]) && len(m[3]) >= 4 {
+				return m[1] + maskValue(m[2], m[3])
+			}
+			return x
+		})
 	}
 	return v
 }
@@ -175,6 +271,8 @@ func maskSecrets(q string) (out string, named bool) {
 	return strings.Join(parts, "&"), named
 }
 
+var botToken = regexp.MustCompile(`^bot\d{6,}:[A-Za-z0-9_-]{30,}$`)
+
 var secretFolders = map[string]bool{"reset": true, "reset-password": true, "password-reset": true, "password_reset": true, "resetpassword": true, "token": true, "verify": true, "verify-email": true, "confirm": true, "confirmation": true, "activate": true, "activation": true, "invite": true, "invitation": true, "invitations": true, "magic": true, "magic-link": true, "unsubscribe": true, "recover": true}
 
 // maskPath hides tokens that are part of a path, such as /reset/3f9a….
@@ -195,6 +293,10 @@ func maskPath(p string) string {
 			}
 		}
 		if n >= 2 && plainToken(x) && secretFolders[strings.ToLower(seg[i-1])] {
+			seg[i], changed = hidden, true
+			continue
+		}
+		if strings.HasPrefix(x, "bot") && botToken.MatchString(x) {
 			seg[i], changed = hidden, true
 			continue
 		}

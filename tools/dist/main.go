@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +29,9 @@ func main() {
 		if !slices.Contains(platforms, p) {
 			fail(fmt.Errorf("unknown platform %q; use %s", p, strings.Join(platforms, ", ")))
 		}
+	}
+	if err := committed(); err != nil {
+		fail(err)
 	}
 	sums := ""
 	for _, p := range want {
@@ -47,6 +51,31 @@ func main() {
 		fail(err)
 	}
 	fmt.Println(filepath.Join("dist", "SHA256SUMS"))
+}
+
+// built is the time written into the packages: that of the commit, so that
+// building the same commit twice gives the same files.
+var built = time.Now().Truncate(time.Second)
+
+// committed makes sure that the packages come from a commit, whose number Go
+// writes into the programs. Without Git there is nothing to check.
+func committed() error {
+	if _, err := os.Stat(".git"); err != nil {
+		return nil
+	}
+	out, err := exec.Command("git", "status", "--porcelain").Output()
+	if err != nil {
+		return fmt.Errorf("git status: %w", err)
+	}
+	if len(out) > 0 {
+		return fmt.Errorf("commit these changes first, so that the packages can be traced to a commit:\n%s", out)
+	}
+	if out, err = exec.Command("git", "log", "-1", "--format=%ct").Output(); err == nil {
+		if n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); err == nil {
+			built = time.Unix(n, 0).UTC()
+		}
+	}
+	return nil
 }
 
 func fail(err error) {
@@ -108,13 +137,12 @@ func mode(path string) os.FileMode {
 func writeTar(w io.Writer, dir string, files []string) error {
 	z := gzip.NewWriter(w)
 	t := tar.NewWriter(z)
-	now := time.Now().Truncate(time.Second)
 	for _, p := range files {
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		h := &tar.Header{Name: dir + "/" + filepath.Base(p), Mode: int64(mode(p)), Size: int64(len(b)), ModTime: now, Typeflag: tar.TypeReg}
+		h := &tar.Header{Name: dir + "/" + filepath.Base(p), Mode: int64(mode(p)), Size: int64(len(b)), ModTime: built, Typeflag: tar.TypeReg}
 		if err := t.WriteHeader(h); err != nil {
 			return err
 		}
@@ -130,13 +158,12 @@ func writeTar(w io.Writer, dir string, files []string) error {
 
 func writeZip(w io.Writer, dir string, files []string) error {
 	z := zip.NewWriter(w)
-	now := time.Now()
 	for _, p := range files {
 		b, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		h := &zip.FileHeader{Name: dir + "/" + filepath.Base(p), Method: zip.Deflate, Modified: now}
+		h := &zip.FileHeader{Name: dir + "/" + filepath.Base(p), Method: zip.Deflate, Modified: built}
 		h.SetMode(mode(p))
 		f, err := z.CreateHeader(h)
 		if err != nil {

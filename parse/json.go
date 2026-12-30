@@ -80,7 +80,8 @@ func (p jsonLog) Parse(line string, r *Record) bool {
 		return false
 	}
 	r.Status = st
-	r.Bytes = atoi64(str("body_bytes_sent", "bytes_sent", "DownstreamContentSize", "bytes", "size", "response_size"))
+	bytes := str("body_bytes_sent", "bytes_sent", "DownstreamContentSize", "bytes", "size", "response_size")
+	r.Bytes, r.Unsized = atoi64(bytes), bytes == ""
 	r.UA = str("http_user_agent", "user_agent", "request_User-Agent", "agent", "userAgent")
 	r.Referer = str("http_referer", "referer", "referrer", "request_Referer")
 	r.User = str("remote_user", "user", "ClientUsername")

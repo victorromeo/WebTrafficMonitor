@@ -10,6 +10,14 @@ import (
 // \xHH that servers write for odd bytes, overlong and full-width characters,
 // upper case, and any kind or amount of white space.
 func normalise(s string) string {
+	t, _ := normaliseLines(s)
+	return t
+}
+
+// normaliseLines also returns the text with its line breaks as they were, or
+// "" if it has none. To a shell, a line break ends one command and starts
+// the next; everywhere else it is just white space.
+func normaliseLines(s string) (string, string) {
 	for n := 0; n < 6 && strings.ContainsAny(s, `%\`); n++ {
 		t := unescape(s)
 		if t == s {
@@ -23,13 +31,24 @@ func normalise(s string) string {
 		plain = c > ' ' && c < 0x7f && c != '+' && (c < 'A' || c > 'Z')
 	}
 	if plain {
-		return s
+		return s, ""
 	}
+	broken := ""
+	if strings.ContainsAny(s, "\n\r") {
+		broken = plainText(s, true)
+	}
+	return plainText(s, false), broken
+}
+
+// plainText is the last step of normalise. With breaks it keeps line breaks.
+func plainText(s string, breaks bool) string {
 	b := make([]byte, 0, len(s))
 	put := func(c byte) {
 		switch {
 		case c == 0:
 			return
+		case breaks && (c == '\n' || c == '\r'):
+			c = '\n'
 		case c <= ' ' || c == 0x7f || c == '+':
 			if len(b) > 0 && b[len(b)-1] == ' ' {
 				return

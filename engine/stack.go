@@ -18,6 +18,7 @@ type Stack struct {
 	Home    []int64 // recent sizes of the front page
 	Techs   map[string]*TechUse
 	Files   map[string]*FileUse
+	Sized   bool // some answer had a size, so the log records them
 	same    sameSizes
 	told    func(at int64, page, detail, severity string)
 }
@@ -27,22 +28,33 @@ type Stack struct {
 // that have nothing in common.
 type sameSizes map[int64][]uint32
 
-const catchAllPages = 3 // different files with one size before it counts
+const (
+	catchAllPages = 3  // different files with one size before it counts
+	unsizedPages  = 10 // different files served, when nobody knows their size
+)
+
+// enough is how many different files say that a size means nothing.
+func enough(size int64) int {
+	if size == sizeNone {
+		return unsizedPages
+	}
+	return catchAllPages
+}
 
 func (m sameSizes) note(size int64, path string) {
-	if l := m[size]; len(l) < catchAllPages {
+	if l := m[size]; len(l) < enough(size) {
 		if len(m) >= 500 {
 			clear(m)
 		}
-		m[size] = note(l, uint32(hash64(parse.PageName(path))), catchAllPages)
+		m[size] = note(l, uint32(hash64(parse.PageName(path))), enough(size))
 	}
 }
 
-func (m sameSizes) has(size int64) bool { return len(m[size]) >= catchAllPages }
+func (m sameSizes) has(size int64) bool { return len(m[size]) >= enough(size) }
 
 func (m sameSizes) any() bool {
-	for _, l := range m {
-		if len(l) >= catchAllPages {
+	for n, l := range m {
+		if n > 0 && len(l) >= catchAllPages {
 			return true
 		}
 	}
@@ -85,17 +97,47 @@ func (st *Stack) fallback(r *parse.Record) bool {
 // landed says whether an attack that needs no second try was answered with
 // success, by something other than the page the site sends for everything.
 func (st *Stack) landed(r *parse.Record) bool {
-	if r.Threat&parse.RCE == 0 || r.Status < 200 || r.Status > 299 {
+	what := r.Threat & (parse.RCE | parse.SQLi | parse.Traversal)
+	if what == parse.SQLi && r.Weak || what == 0 || r.Status < 200 || r.Status > 299 {
 		return false
 	}
-	if r.Path == "/" || r.Status != 200 {
+	if r.Status != 200 {
 		return true
 	}
+	if r.Path == "/" { // the usual front page: nothing came of it, as far as one can see
+		return what&parse.RCE != 0 || r.Threat&parse.Unsized != 0 || !st.fallback(r)
+	}
+	n := r.Bytes
+	if r.Threat&parse.Unsized != 0 {
+		n = sizeNone
+	}
+	st.sizes().note(n, r.Path)
+	return !st.fallback(r) && !st.same.has(n)
+}
+
+// half says whether a command injection got an answer after which it can
+// still have run: a page that broke, or one that sent the visitor on.
+func (st *Stack) half(r *parse.Record) bool {
+	if r.Threat&parse.RCE == 0 {
+		return false
+	}
+	switch r.Status {
+	case 500, 502, 504:
+		return true
+	case 302, 303, 307:
+		// Some sites send every address to their sign-in page.
+		n := -1000 - int64(r.Status)
+		st.sizes().note(n, r.Path)
+		return !st.same.has(n)
+	}
+	return false
+}
+
+func (st *Stack) sizes() sameSizes {
 	if st.same == nil {
 		st.same = sameSizes{}
 	}
-	st.same.note(r.Bytes, r.Path)
-	return !st.fallback(r) && !st.same.has(r.Bytes)
+	return st.same
 }
 
 // named says whether the user listed a technology, or a product built on it.

@@ -22,6 +22,7 @@ type custom struct {
 	pieces  []piece
 	tail    string
 	proxies *Proxies
+	unsized bool // no field holds the size of the answer
 }
 
 func (c *custom) Name() string { return c.name }
@@ -56,7 +57,7 @@ func (c *custom) Parse(line string, r *Record) bool {
 		}
 	}
 	c.proxies.visitor(r, r.forwarded)
-	r.forwarded = ""
+	r.forwarded, r.Unsized = "", c.unsized
 	return finish(r)
 }
 
@@ -174,6 +175,7 @@ func (c *custom) check() (Parser, error) {
 	if have.Status == 0 {
 		return nil, fmt.Errorf("the format has no status code")
 	}
+	c.unsized = have.Bytes == 0
 	return c, nil
 }
 

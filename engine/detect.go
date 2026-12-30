@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"math"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -44,7 +45,10 @@ type Alert struct {
 	told    int    // the grade when it was passed on to notify, or 0
 	event   bool   // made from an Event
 	signals map[string]uint32
-	slow    map[string]bool // signals that took 24 hours to add up
+	slow    map[string]bool   // signals that took 24 hours to add up
+	kinds   map[string]uint32 // for many clients together: what they did
+	won     map[string]bool   // and which of that was answered with success
+	gone    bool              // for a file: it was refused since
 }
 
 const (
@@ -91,7 +95,7 @@ type detector struct {
 	lull    int     // longest quiet spell that turned out to be normal
 	reqs    float64 // slow averages, for how many requests one visitor makes
 	guests  float64
-	pathOK  map[string]bool
+	spread  spread
 	nets    map[string]*netWin
 	slow    map[string]*slowWin
 	same    sameSizes
@@ -102,22 +106,39 @@ type detector struct {
 // stay below every limit on purpose.
 type slowWin struct {
 	at   [24]int64 // hours
-	n    [24][nAttack + 1]uint32
-	ok   [24]parse.Threat    // what was answered with success
-	told [nAttack + 1]uint32 // the total when it was last reported
+	n    [24]slowSum
+	ok   [24]parse.Threat // what was answered with success
+	told slowSum          // the total when it was last reported
 }
 
-const slowLanded = nAttack // the place of successful command injections
+// slowSum counts attacks by kind, and after them those that landed.
+type slowSum [nAttack + nLand]uint32
+
+// visitor is who attacks are counted against over a day. One IPv6 connection
+// has a whole /64 to itself, and can use another address each time.
+func visitor(ip string) string {
+	if !strings.Contains(ip, ":") {
+		return ip
+	}
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	p, _ := a.Prefix(64)
+	return p.String()
+}
 
 func (w *slowWin) add(t int64, row *IPStat) {
 	i := t / 60 % 24
 	if w.at[i] != t/60 {
-		w.at[i], w.n[i], w.ok[i] = t/60, [nAttack + 1]uint32{}, 0
+		w.at[i], w.n[i], w.ok[i] = t/60, slowSum{}, 0
 	}
 	for k := range nAttack {
 		w.n[i][k] += row.Threat[k]
 	}
-	w.n[i][slowLanded] += row.Landed
+	for k, n := range row.Landed {
+		w.n[i][nAttack+k] += n
+	}
 	if !row.sameAnswers() {
 		w.ok[i] |= row.OKWhat
 	}
@@ -133,11 +154,19 @@ func (w *slowWin) reached(t int64) (what parse.Threat) {
 	return
 }
 
-// sameAnswers says whether all attacks got the very same page, which a site
-// that answers everything with success does.
-func (s *IPStat) sameAnswers() bool { return s.AttackOK >= 3 && !s.OKVaries && s.Landed == 0 }
+// sameAnswers says whether attacks on different pages all got the very same
+// answer, which a site that answers everything with success gives. The same
+// answer from one page says nothing: a blind SQL injection looks like that.
+func (s *IPStat) sameAnswers() bool {
+	return s.AttackOK >= 3 && !s.OKVaries && s.OKPages && s.landed() == 0
+}
 
-func (w *slowWin) total(t int64) (sum [nAttack + 1]uint32) {
+// landed counts attacks that were answered with success and need no second try.
+func (s *IPStat) landed() uint32 {
+	return s.Landed[landSQL] + s.Landed[landFile] + s.Landed[landCommand]
+}
+
+func (w *slowWin) total(t int64) (sum slowSum) {
 	for i := range w.at {
 		if t/60-w.at[i] < 24 {
 			for k, n := range w.n[i] {
@@ -151,10 +180,11 @@ func (w *slowWin) total(t int64) (sum [nAttack + 1]uint32) {
 const maxSlow = 50_000
 
 // slowSums counts what a client did in the last 24 hours, minute t included.
-func (d *detector) slowSums(t int64, row *IPRow, partial bool) (*slowWin, [nAttack + 1]uint32) {
-	w := d.slow[row.K]
+func (d *detector) slowSums(t int64, row *IPRow, partial bool) (*slowWin, slowSum) {
+	who := visitor(row.K)
+	w := d.slow[who]
 	if row.Attacks() == 0 {
-		return nil, [nAttack + 1]uint32{} // nothing new to report
+		return nil, slowSum{} // nothing new to report
 	}
 	if w == nil {
 		if len(d.slow) >= maxSlow {
@@ -181,7 +211,7 @@ func (d *detector) slowSums(t int64, row *IPRow, partial bool) (*slowWin, [nAtta
 			}
 		}
 		w = &slowWin{}
-		d.slow[row.K] = w
+		d.slow[who] = w
 	}
 	if !partial {
 		w.add(t, &row.IPStat)
@@ -193,7 +223,7 @@ func (d *detector) slowSums(t int64, row *IPRow, partial bool) (*slowWin, [nAtta
 }
 
 func newDetector(set Settings, first int64) *detector {
-	d := &detector{set: set, trust: set.trusted(), next: first, first: first, ips: map[string]*ipWin{}, open: map[string]*Alert{}, ruleRun: make([]int, len(set.Rules)), pathOK: map[string]bool{}, nets: map[string]*netWin{}, slow: map[string]*slowWin{}, same: sameSizes{}}
+	d := &detector{set: set, trust: set.trusted(), next: first, first: first, ips: map[string]*ipWin{}, open: map[string]*Alert{}, ruleRun: make([]int, len(set.Rules)), nets: map[string]*netWin{}, slow: map[string]*slowWin{}, same: sameSizes{}}
 	hist := func() []float32 {
 		h := make([]float32, seasonal*day)
 		for i := range h {
@@ -653,6 +683,7 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 
 	e.stepChanges(s, d, t, m, hit)
 	e.stepRanges(s, d, t, m, hit, partial)
+	e.stepSpread(s, d, t, m, hit, partial)
 
 	for i, r := range d.set.Rules {
 		v, known := value(q, r.Metric)
@@ -684,9 +715,12 @@ func (e *Engine) step(s *Source, d *detector, t int64, partial bool) {
 			continue
 		}
 		wait := 5
+		if strings.HasPrefix(k, "exposure:") && !a.gone {
+			wait = day // one alert a day for a file that stays open
+		}
 		if strings.HasPrefix(k, "security:access:") {
 			wait = day // the page stays marked as protected, so this can last
-		} else if k == "blacklist" || k == "unreadable" {
+		} else if k == "blacklist" || k == "unreadable" || k == "spread" {
 			wait = 60 // these come back all day; one alert is enough
 		}
 		if a.quiet++; a.quiet >= wait {
@@ -789,9 +823,11 @@ func (e *Engine) exposed(s *Source, d *detector, t int64, m *Minute, hit map[str
 					d.home = append(d.home[max(0, len(d.home)-19):], n)
 				}
 			}
+		} else if a := d.open["exposure:"+k]; a != nil && p.ProbeOK == 0 && p.E4 > 0 {
+			a.gone = true // if it comes back, that is news
 		} else if p.ProbeOK > 0 {
 			for _, n := range p.OKSizes {
-				if n >= 0 {
+				if n >= 0 || n == sizeNone {
 					d.same.note(n, k)
 				}
 			}
@@ -817,6 +853,8 @@ func (e *Engine) exposed(s *Source, d *detector, t int64, m *Minute, hit map[str
 				return true
 			case sizeHead:
 				return !d.same.any()
+			case sizeNone:
+				return !d.same.has(n)
 			}
 			return !d.same.has(n) && (n == 0 || !slices.Contains(d.home, n))
 		}) {
@@ -824,18 +862,15 @@ func (e *Engine) exposed(s *Source, d *detector, t int64, m *Minute, hit map[str
 		}
 		k := "exposure:" + p.K
 		hit[k] = true
-		if d.pathOK[k] && d.open[k] == nil {
-			continue // reported once already
-		}
-		d.pathOK[k] = true
 		title, advice := "Sensitive file may be public", "Open this address yourself. If it shows real content, block it, then change any password or key it contains."
 		if parse.WebShell(parse.Plain(p.K)) {
 			title, advice = "Possible web shell answered", "This is a name intruders give to a tool they leave on a server. Check at once whether the file exists and who put it there. If you did not, treat the server as broken into."
 		}
-		e.raise(s, d, k, t, Alert{Rules: []string{"exposure"}, Kind: "exposure", Metric: "attacks", Severity: "critical", Path: p.K, Title: title, Peak: float64(p.ProbeOK),
+		a := e.raise(s, d, k, t, Alert{Rules: []string{"exposure"}, Kind: "exposure", Metric: "attacks", Severity: "critical", Path: p.K, Title: title, Peak: float64(p.ProbeOK),
 			Detail:   fmt.Sprintf("%s was requested and the server answered with success.", p.K),
 			Evidence: []string{fmt.Sprintf("%d successful downloads in one minute, %s sent", p.ProbeOK, size(p.Bytes))},
 			Advice:   advice})
+		a.gone = false
 	}
 }
 
@@ -865,16 +900,17 @@ func size(b int64) string {
 }
 
 // judge combines everything one client did into a single incident.
-func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w *ipWin, sum *IPStat, slow *slowWin, day [nAttack + 1]uint32, hit map[string]bool) {
+func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w *ipWin, sum *IPStat, slow *slowWin, day slowSum, hit map[string]bool) {
 	set := &d.set
 	sig, long := map[string]uint32{}, map[string]bool{}
 	key := "client:" + row.K
-	// Something that takes hours is told once, and again when it doubles.
-	news := func(i int) bool {
+	// Something that takes hours is told once, and again when there is a
+	// multiple of it.
+	news := func(i int, times uint32) bool {
 		if day[i] < slow.told[i] {
 			slow.told[i] = 0 // the last ones are more than 24 hours old
 		}
-		if d.open[key] == nil && slow.told[i] > 0 && day[i] < 2*slow.told[i] {
+		if d.open[key] == nil && slow.told[i] > 0 && day[i] < times*slow.told[i] {
 			return false
 		}
 		slow.told[i] = max(day[i], 1)
@@ -902,7 +938,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 		if i >= nAttack || slow == nil {
 			continue
 		}
-		if row.Landed > 0 && n.T == parse.RCE && news(slowLanded) {
+		if slices.ContainsFunc([]int{landSQL, landFile, landCommand, landHalf}, func(k int) bool { return landKinds[k] == n.T && row.Landed[k] > 0 && news(nAttack+k, 4) }) {
 			sig[n.Name] = sum.Threat[i] // one is enough
 			continue
 		}
@@ -912,7 +948,7 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 		}
 		if day[i] < lim {
 			slow.told[i] = 0
-		} else if row.Threat[i] > 0 && news(i) {
+		} else if row.Threat[i] > 0 && news(i, 2) {
 			sig[n.Name], long[n.Name] = day[i], true
 		}
 	}
@@ -937,13 +973,26 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 		return
 	}
 	if d.open[key] == nil {
-		n := 0
-		for k := range d.open {
+		n, known := 0, map[string]bool{}
+		for k, a := range d.open {
 			if strings.HasPrefix(k, "client:") {
 				n++
+			} else if k == "distributed" {
+				n += 10 // it goes on, even when the first ones have fallen silent
+			} else {
+				continue
+			}
+			for x := range a.won {
+				known[x] = true
 			}
 		}
-		if n >= 10 { // a botnet should be one alert, not hundreds
+		fresh := false // whether it had success with something no other open alert tells of
+		for x := range wins(sum, sig) {
+			fresh = fresh || !known[x]
+		}
+		// A botnet should be one alert, not hundreds. But decoys must not hide
+		// the one whose attack was answered with success.
+		if n >= 10 && !fresh {
 			hit["distributed"] = true
 			a := e.raise(s, d, "distributed", t, Alert{Rules: []string{"distributed"}, Kind: "client", Metric: "attacks", Severity: "critical", Title: "Attack from many clients at once", Peak: 0,
 				Advice: "Block by behaviour, not by address: rate-limit the targeted pages, or require a challenge in front of them."})
@@ -952,7 +1001,18 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 			}
 			a.signals[row.K] = 1
 			a.Peak = float64(len(a.signals))
-			a.Detail = fmt.Sprintf("%d more clients misbehaved while at least 10 others were already being reported.", len(a.signals))
+			if a.kinds == nil {
+				a.kinds, a.won = map[string]uint32{}, map[string]bool{}
+			}
+			for k, v := range sig {
+				a.kinds[k] += v
+				a.sign = max(a.sign, len(signOrder)-signOrder[k])
+			}
+			for name := range wins(sum, sig) {
+				a.won[name] = true
+				a.sign = max(a.sign, 2*len(signOrder)-signOrder[name])
+			}
+			a.Detail = fmt.Sprintf("%d more clients misbehaved while at least 10 others were already being reported. What they did: %s.", len(a.signals), a.did())
 			return
 		}
 	}
@@ -961,13 +1021,19 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 		k string
 		n uint32
 	}
-	order := map[string]int{"Command or code injection": 0, "SQL injection": 1, "Password guessing": 2, "Path traversal": 3, "Cross-site scripting": 4, "Request flood": 5, "Attack tool": 6, "Sensitive file probe": 7, "Unusual query": 8, "Unusual method": 9, "Technology mismatch": 10, "Scanning for pages": 11}
+	order := signOrder
 	a := e.raise(s, d, key, t, Alert{Kind: "client", Metric: "attacks", Severity: "info", Client: row.K})
 	if a.signals == nil {
 		a.signals = map[string]uint32{}
 	}
 	if a.slow == nil {
 		a.slow = map[string]bool{}
+	}
+	if a.won == nil {
+		a.won = map[string]bool{}
+	}
+	for name := range wins(sum, sig) {
+		a.won[name] = true
 	}
 	for k, v := range sig {
 		if v > a.signals[k] {
@@ -993,6 +1059,9 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 			per = "in 1 min"
 		} else if a.slow[x.k] {
 			per = "in 24 hours"
+			if v := visitor(row.K); v != row.K {
+				per += " from " + v
+			}
 		}
 		parts = append(parts, fmt.Sprintf("%s: %d %s", lowerFirst(x.k), x.n, per))
 	}
@@ -1004,6 +1073,9 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 	catchAll := sum.sameAnswers()
 	if sum.AttackOK > 0 && !catchAll {
 		a.Evidence = []string{a.Evidence[0], fmt.Sprintf("%d of its attack requests were answered with success, such as %s", sum.AttackOK, sum.OKSample)}
+	}
+	if sum.AttackOK == 0 && sum.Landed[landHalf] > 0 && len(a.Evidence) == 1 {
+		a.Evidence = append(a.Evidence, fmt.Sprintf("%d got an error or a redirect as answer; the command can have run all the same", sum.Landed[landHalf]))
 	}
 	if a.signals["Unusual method"] > 0 && len(a.Evidence) < 3 && !slices.ContainsFunc(a.Evidence, func(s string) bool { return strings.HasPrefix(s, "Methods") }) {
 		a.Evidence = append(a.Evidence, "Methods it tried: "+sum.Verbs)
@@ -1049,8 +1121,9 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 			case x.k == "Technology mismatch":
 				v = "info"
 			case x.k == "Password guessing" && many(x.k, set.LoginAttempts), x.k == "Request flood" && many(x.k, set.FloodPerMin),
-				x.k == "Command or code injection" && (sum.Landed > 0 || day[slowLanded] > 0),
-				x.k == "SQL injection" && won&parse.SQLi != 0, x.k == "Path traversal" && won&parse.Traversal != 0,
+				x.k == "Command or code injection" && sum.Landed[landCommand]+day[nAttack+landCommand] > 0,
+				x.k == "SQL injection" && (sum.Landed[landSQL]+day[nAttack+landSQL] > 0 || x.n >= 20 && won&parse.SQLi != 0),
+				x.k == "Path traversal" && (sum.Landed[landFile]+day[nAttack+landFile] > 0 || x.n >= 20 && won&parse.Traversal != 0),
 				x.k == "Cross-site scripting" && x.n >= 20 && won&parse.XSS != 0:
 				v = "critical"
 			}
@@ -1076,6 +1149,45 @@ func (e *Engine) judge(s *Source, d *detector, t int64, m *Minute, row IPRow, w 
 	default:
 		a.Advice = "Block this address. Review the requests that were answered with success, because those reached your application."
 	}
+}
+
+// wins are the reported attacks that were answered with success.
+func wins(sum *IPStat, sig map[string]uint32) map[string]bool {
+	out := map[string]bool{}
+	for i, v := range sum.Landed[:landHalf] {
+		if name := threatName(landKinds[i]); v > 0 && sig[name] > 0 {
+			out[name] = true
+		}
+	}
+	return out
+}
+
+// signOrder ranks what a client can do, the worst first.
+var signOrder = map[string]int{"Command or code injection": 0, "SQL injection": 1, "Password guessing": 2, "Path traversal": 3, "Cross-site scripting": 4, "Request flood": 5, "Attack tool": 6, "Sensitive file probe": 7, "Unusual query": 8, "Unusual method": 9, "Technology mismatch": 10, "Scanning for pages": 11}
+
+func threatName(t parse.Threat) string {
+	for _, n := range parse.ThreatNames {
+		if n.T == t {
+			return n.Name
+		}
+	}
+	return ""
+}
+
+// did lists what many clients did together, the worst first.
+func (a *Alert) did() string {
+	var l []string
+	for k := range a.kinds {
+		l = append(l, k)
+	}
+	slices.SortFunc(l, func(x, y string) int { return signOrder[x] - signOrder[y] })
+	for i, k := range l {
+		l[i] = lowerFirst(k)
+		if a.won[k] {
+			l[i] += " (some answered with success)"
+		}
+	}
+	return strings.Join(l, ", ")
 }
 
 func signRule(name string) string {
@@ -1267,7 +1379,7 @@ func (e *Engine) tell(s *Source) {
 		}
 		if a.Open && a.Grade > a.told && now-a.Last < 10*minuteMS && len(s.Paths) > 0 && e.notify != nil {
 			c := *a
-			c.signals, c.slow, c.Update = nil, nil, a.told > 0
+			c.signals, c.slow, c.kinds, c.won, c.Update = nil, nil, nil, nil, a.told > 0
 			c.Evidence = slices.Clone(a.Evidence)
 			c.Places = e.places(a)
 			e.notify(&c)

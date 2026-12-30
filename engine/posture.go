@@ -24,7 +24,10 @@ type Posture struct {
 	OldTLS   int64            // successful requests over an outdated protocol
 	Plain    int64            // successful requests without encryption, on a site that has it
 	SignedIn map[uint32]int64 // clients that signed in through a form, and when they were last seen inside
+	Names    bool             // Account.Proven is being kept
 	sent     map[uint32]sentAway
+	turned   map[uint32]sentAway // who was refused, and where: method and page
+	trying   map[uint32]int64    // sign-ins whose outcome is not known yet
 	told     func(at int64, page, detail, severity string)
 }
 
@@ -36,7 +39,8 @@ type sentAway struct {
 }
 
 const (
-	followTime  = 15_000 // ms between a redirect and the request it causes
+	followTime  = 15_000        // ms between a redirect and the request it causes
+	proofTime   = 10 * minuteMS // between a refusal and the same request with a name
 	sessionTime = 30 * 24 * hourMS
 	maxSignedIn = 20_000
 )
@@ -62,6 +66,7 @@ type Account struct {
 	Nets   []string
 	Agents []string
 	From   []string // countries, by code
+	Proven bool     // it opened a page that had refused the same visitor without it
 }
 
 // Change is a security change seen in one minute.
@@ -95,7 +100,13 @@ func network(ip string) string {
 // login says that the request is for a sign-in page.
 func (ps *Posture) check(r *parse.Record, agent string, login bool, country func(string) string) string {
 	if ps.Pages == nil {
-		ps.Pages, ps.Accounts = map[string]*PageAccess{}, map[string]*Account{}
+		ps.Pages, ps.Accounts, ps.Names = map[string]*PageAccess{}, map[string]*Account{}, true
+	}
+	if !ps.Names { // learned by a version that did not ask for proof
+		for _, a := range ps.Accounts {
+			a.Proven = true
+		}
+		ps.Names = true
 	}
 	served := r.Status >= 200 && r.Status < 300 || r.Status == 304
 	refused := r.Status == 401 || r.Status == 403
@@ -109,6 +120,7 @@ func (ps *Posture) check(r *parse.Record, agent string, login bool, country func
 
 	moved := r.Status >= 300 && r.Status < 400 && !served
 	inside := ps.signIn(r, client, login, moved)
+	proven := ps.proven(r, client, served, refused)
 	if served || refused || moved {
 		key := pageKey(r.Path)
 		pg := ps.Pages[key]
@@ -121,17 +133,26 @@ func (ps *Posture) check(r *parse.Record, agent string, login bool, country func
 		}
 		known := len(pg.Clients) >= 5
 		broke, method := false, false
-		if served && r.User == "" && r.Method != "OPTIONS" {
+		if served && !proven && r.Method != "OPTIONS" {
+			// Servers log whatever name a browser sends, also where nobody
+			// checks it. Without proof it is worth nothing.
+			name := ""
+			if r.User != "" {
+				name = fmt.Sprintf(". It came with the user name %q, which was never seen to open a page that refuses strangers", clip(r.User, 40))
+			}
 			if known && pg.Refused >= refusedPages && pg.Served*100 < pg.N*3 {
-				say("access", key, "%s normally refuses access (%d of %d requests), but this one was answered with success", key, pg.Refused, pg.N)
+				say("access", key, "%s normally refuses access (%d of %d requests), but this one was answered with success%s", key, pg.Refused, pg.N, name)
 				broke = true
-			} else if known && pg.SignedIn >= refusedPages && pg.SignedIn*100 > pg.Served*97 {
-				say("access", key, "%s is normally only served to signed-in users, but this request had no user", key)
+			} else if known && pg.SignedIn >= refusedPages && pg.SignedIn*100 > pg.Served*97 && (r.User == "" || pg.Refused >= refusedPages) {
+				if name == "" {
+					name = ", but this request had no user"
+				}
+				say("access", key, "%s is normally only served to signed-in users%s", key, name)
 				broke = true
 			} else if pg.Gated && !inside && !login {
-				say("access", key, "%s normally sends strangers to the sign-in page (%d times), but this one was answered with success", key, pg.ToLogin)
+				say("access", key, "%s normally sends strangers to the sign-in page (%d times), but this one was answered with success%s", key, pg.ToLogin, name)
 			}
-			if !inside && !login && pg.ToLogin > 0 {
+			if r.User == "" && !inside && !login && pg.ToLogin > 0 {
 				pg.Let++
 			}
 			ps.gate(key, pg, r.Time)
@@ -196,7 +217,7 @@ func (ps *Posture) check(r *parse.Record, agent string, login bool, country func
 		if ac == nil {
 			if len(ps.Accounts) >= maxAccounts {
 				for k, v := range ps.Accounts {
-					if v.N < 20 {
+					if v.N < 20 && !v.Proven {
 						delete(ps.Accounts, k)
 					}
 				}
@@ -207,6 +228,7 @@ func (ps *Posture) check(r *parse.Record, agent string, login bool, country func
 			ac = &Account{}
 			ps.Accounts[strings.Clone(r.User)] = ac
 		}
+		ac.Proven = ac.Proven || proven
 		net, cc := network(r.IP), country(r.IP)
 		newNet, newAgent := !slices.Contains(ac.Nets, net), !slices.Contains(ac.Agents, agent)
 		if newNet && newAgent && ac.N >= 30 {
@@ -243,6 +265,27 @@ func newCountry(cc string, before []string) string {
 	return fmt.Sprintf(", and from %s for the first time (before: %s)", geo.CountryName(cc), strings.Join(l, ", "))
 }
 
+// proven says whether the user name of a request can be believed: the server
+// refused the same visitor the same page without it, or did so before.
+func (ps *Posture) proven(r *parse.Record, client uint32, served, refused bool) bool {
+	if refused {
+		if ps.turned == nil {
+			ps.turned = map[uint32]sentAway{}
+		} else if len(ps.turned) >= maxSignedIn {
+			clear(ps.turned)
+		}
+		ps.turned[client] = sentAway{r.Method + " " + pageKey(r.Path), r.Time}
+	}
+	if r.User == "" {
+		return false
+	}
+	if a := ps.Accounts[r.User]; a != nil && a.Proven {
+		return true
+	}
+	x, ok := ps.turned[client]
+	return served && ok && x.page == r.Method+" "+pageKey(r.Path) && r.Time-x.at <= proofTime && x.at-r.Time <= proofTime
+}
+
 // signIn follows who is sent to the sign-in page and who gets through it. It
 // says whether a client has signed in.
 func (ps *Posture) signIn(r *parse.Record, client uint32, login, moved bool) bool {
@@ -261,12 +304,29 @@ func (ps *Posture) signIn(r *parse.Record, client uint32, login, moved bool) boo
 			delete(ps.sent, client)
 		}
 		// A form that was accepted leads somewhere else; a refused one is
-		// shown again.
+		// shown again, at once or after a redirect back to it.
 		if r.Method == "POST" && moved {
+			if ps.trying == nil {
+				ps.trying = map[uint32]int64{}
+			} else if len(ps.trying) >= maxSignedIn {
+				forgetOldest(ps.trying)
+			}
+			ps.trying[client] = r.Time
+		} else if at, ok := ps.trying[client]; ok && r.Method == "GET" {
+			if r.Time-at <= followTime {
+				delete(ps.SignedIn, client)
+			}
+			delete(ps.trying, client)
+		}
+	} else if at, ok := ps.trying[client]; ok && (r.Status >= 200 && r.Status < 300 || r.Status == 304) {
+		if _, in := ps.SignedIn[client]; !in && r.Time-at <= proofTime {
 			if len(ps.SignedIn) >= maxSignedIn {
 				forgetOldest(ps.SignedIn)
 			}
 			ps.SignedIn[client] = r.Time
+		}
+		if r.Time-at > followTime {
+			delete(ps.trying, client)
 		}
 	} else if moved && r.Method == "GET" && r.User == "" {
 		if len(ps.sent) >= maxSignedIn {

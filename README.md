@@ -49,6 +49,7 @@ It is best to let the web server log the visitor's address; Recommendations has 
 | Spikes | Requests, visitors, bandwidth, 4xx, 5xx, response time, logins, attack requests or unusual queries far above the last hour and, after two days, above the same time on earlier days |
 | Traffic stopped | A silence much longer than this site usually has |
 | Log problems | A followed log that cannot be read, lost lines from its end, was emptied, or has been silent far longer than ever before |
+| Attack spread out | Attack requests that each come from a client that sent too few to be reported by itself, added up for the whole site over an hour and over a day |
 | Attacks by one client | SQL and NoSQL injection, cross-site scripting, path traversal, requests aimed at internal addresses, command and template injection, known attacks on products such as SharePoint or Confluence, probing for secrets, attack tools, password guessing, scanning, floods. Adds up over 5 minutes and over 24 hours |
 | Unreadable lines | Log lines that do not fit the format, which a visitor may cause on purpose to hide |
 | Unusual query | Parameters or values that do not fit what each page normally receives |
@@ -69,13 +70,19 @@ Alerts have three severities: **Critical** (red octagon) needs action now, **Iss
 
 Under **Settings, Detection rules** every rule can be switched off, given a fixed severity, and tuned with its own limit or sensitivity. Rules that look at single requests can leave out pages, for example a search page that legitimately receives SQL words. The rules that guard the monitor itself are always on. Saving examines the stored history again and shows how the number of alerts changed. Left-out pages apply to requests read from then on. Requests that a rule would have marked are shown as ignored, and Recommendations reminds you while a rule about attacks is off. When one alert has several causes, the most severe rule counts.
 
-SQL injection, path traversal and command injection are critical as soon as the server answers one with success, however few there are.
+One SQL injection, path traversal or command injection is enough for an alert when the server answers it with success, and that alert is critical. One command injection is also reported when the answer was an error or a redirect, because the command can have run all the same.
+
+A sensitive file that was served keeps its alert open for a day. Once the server refuses it, being served again is a new alert.
+
+To tell a leaked file from a site that answers everything with the same page, the monitor compares the sizes of answers. If your log has no sizes, it reports more rather than less, and Recommendations has the lines that add them. On IIS, that is the field **Bytes Sent**.
+
+A limit raised far above the usual one, or pages left out until nothing is left, silences a rule as well as switching it off. The first is a reminder under Recommendations; the second is refused.
 
 ### What counts as normal
 
 The monitor learns from your visitors, and one of them could try to teach it something wrong. Once a page's habits are known, a new parameter, wider values or a new method only become normal when visitors from five networks (IPv4 /24 or IPv6 /48) used them over more than a day. A sensitive page such as an admin tool needs 25 networks and three days. Each change is reported. A page that refused strangers stays protected until you say otherwise: Recommendations asks you. After a release that adds parameters, expect a day of alerts about unusual queries. What was learned is kept over a restart.
 
-Alerts appear in the dashboard, optionally as browser notifications, and are added to `alerts.jsonl` in the data folder. To act on them, start the monitor with `--on-alert /path/to/program`. The program receives the alert as JSON on standard input, and `WTM_TITLE`, `WTM_SEVERITY` and `WTM_SOURCE` as environment variables.
+Alerts appear in the dashboard, optionally as browser notifications, and are added to `alerts.jsonl` in the data folder. To act on them, start the monitor with `--on-alert /path/to/program`. The program receives the alert as JSON on standard input, and `WTM_TITLE`, `WTM_SEVERITY` and `WTM_SOURCE` as environment variables. It gets one alert at a time and has 30 seconds for each. If more than 200 are waiting, the newest are only written to `alerts.jsonl`, and `WTM_MISSED` tells the next run how many that were.
 
 If an incident gets worse, it is passed on again with the same `id`, a higher `grade` and `"update": true`. If you had marked it as handled, it opens again.
 
@@ -139,24 +146,36 @@ Each record contains the hash of the record before it, so editing or removing an
 
 The **Recommendations** page proposes changes based on the last seven days: settings of the monitor, which you can apply with one click (never one that makes it less watchful), and configuration for Nginx, Apache, IIS, Caddy, HAProxy or Traefik, which you copy yourself. The monitor never changes a web server.
 
+## Newer attacks on products
+
+The program knows addresses that attacks on well-known products use, as of December 2026. To add newer ones yourself, put a file `attacks.txt` in the data folder. Each line has a name and one or more texts that must all appear in the address, separated by `|`; at least one of them needs 6 characters. Lines with `#` are comments.
+
+    Acme portal | /acme/setup.do | step=9
+
+It is read again within seconds of a change, and counts for requests read from then on.
+
 ## What it cannot see
 
 - Anything the log leaves out: request bodies, response headers, and usually TLS versions and response times until you log them. The first recommendations cover this.
-- Attacks without a recognisable form. The monitor knows many disguises, but no list is complete, and the one of attacks on products is as old as the program. "No alerts" does not prove that nothing happened.
-- An attacker who changes address on every request and never repeats a page. Only the overall counts would show it.
+- Attacks without a recognisable form. The monitor knows many disguises, but no list is complete, and the one of attacks on products is as old as the program, unless you add to it. "No alerts" does not prove that nothing happened.
+- An attacker who changes address on every request, whose requests are all refused, and who sends fewer than 30 an hour and 150 a day. Nothing is reported then.
+- Who really signed in with a form. The log only shows the redirect that followed, so someone who imitates that pattern can look signed in.
 - Learning takes time. Spikes need 15 minutes of history, daily patterns two full days, and query and access habits a few hundred requests a page. Importing older logs gives it all of this at once.
 
 ## Privacy and security
 
 - All data stays in the data folder (shown at start, change it with `--data`). It holds visitors' addresses, so protect it like the logs. Older data is deleted after 30 days, counted from the newest request; change this in Settings.
-- Passwords, tokens, keys, codes and long random values are hidden before anything is stored: in the address, the referrer and in examples of lines that could not be read. What an older version stored stays as it was until it expires.
+- Passwords, tokens, keys, codes and long random values are hidden before anything is stored: in the address, the referrer and in examples of lines that could not be read. A value without a telling name, such as `p=`, can stay readable. What an older version stored stays as it was until it expires.
 - The dashboard only answers this computer, and only with its key. The key is in the file `access-key` in the data folder, which other accounts cannot read. Delete the file and restart to get a new one. `--no-key` turns this off.
 - To reach the dashboard from other computers, give a password of at least 12 characters and a certificate:
 
       wtm --listen 0.0.0.0:8686 --password-file pw.txt --tls-cert cert.pem --tls-key key.pem
 
-  Any user name works. `--viewer-password-file` adds a second password for people who may look but not change anything. After five wrong passwords an address has to wait, longer each time, and you get an alert. From other computers, the dashboard can only add logs and files in the folders you named at the start; add more with `--allow-folder`. If a proxy in front of the monitor adds the encryption, use `--allow-http` instead of a certificate.
+  Any user name works. `--viewer-password-file` adds a second password for people who may look but not change anything. After five wrong passwords an address has to wait, longer each time, and you get an alert. From other computers, the dashboard can only add logs and files in the folders you named at the start; add more with `--allow-folder`. When many addresses guess at once, everyone who has not signed in before has to wait a few seconds for an answer, but nobody is locked out by it.
+- If a proxy in front of the dashboard adds the encryption, use `--allow-http` instead of a certificate, and name the proxy with `--dashboard-proxy 10.0.0.2`. The monitor then counts wrong passwords by visitor instead of by proxy, and marks its cookie for encrypted connections only. Only name proxies that set `X-Forwarded-For` and `X-Forwarded-Proto` themselves.
 - One log file may hold at most 20 GB once unpacked; change this with `--max-import`.
+
+**Changed in 1.6:** the rules about log problems and redefined habits can no longer be switched off, and more is reported, mostly about single attacks that were answered.
 
 **Changed in 1.5:** the key, the length of the password, and the certificate are now required. A setup that listens on other addresses without a certificate stops with a message that says what to add.
 
@@ -178,7 +197,7 @@ Needs Go 1.24 or later, and no network access.
     make          # build the program and run the tests
     make test     # only the tests
     make check    # also check formatting and likely mistakes
-    make dist     # packages for Windows, macOS and Linux with their SHA-256, in dist/
+    make dist     # from a commit: packages for Windows, macOS and Linux with their SHA-256, in dist/
     make help     # everything else
 
 On Windows, `make.bat` has the same targets and needs nothing but Go. In PowerShell, write `.\make test` instead of `make test`.

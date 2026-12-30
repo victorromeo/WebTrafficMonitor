@@ -37,8 +37,9 @@ type Options struct {
 	Once     string // a key that works once, for the browser opened at the start
 	Secret   string // protects the cookie; random if empty
 	TLS      bool
-	Folders  []string // the only folders the dashboard may read from; nil: any
-	Hook     bool     // whether an alert command is set
+	Proxies  *parse.Proxies // in front of the dashboard; their word is taken for who visits and how
+	Folders  []string       // the only folders the dashboard may read from; nil: any
+	Hook     bool           // whether an alert command is set
 	Demo     bool
 	Version  string
 }
@@ -47,13 +48,15 @@ type server struct {
 	e      *engine.Engine
 	o      Options
 	tries  limiter
+	slow   chan struct{} // the few attempts that wait while everyone is guessing
+	pause  time.Duration
 	start  time.Time
 	onceMu sync.Mutex
 }
 
 // Handler returns the dashboard and its API.
 func Handler(e *engine.Engine, o Options) http.Handler {
-	s := &server{e: e, o: o, start: time.Now()}
+	s := &server{e: e, o: o, start: time.Now(), slow: make(chan struct{}, slowPlaces), pause: 2 * time.Second}
 	s.tries.now = time.Now
 	if s.o.Secret == "" {
 		s.o.Secret = RandomKey()
