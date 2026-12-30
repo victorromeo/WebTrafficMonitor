@@ -348,20 +348,25 @@ function alertItem(a, focus) {
   if (a.kind === 'security' && a.title.startsWith('Connection')) q.threat = 'security';
   const el = h('article', { class: 'alert e-' + a.severity + (a.acked ? ' done' : ''), id: 'a-' + a.id }, h('div', {}, sev(a.severity), a.open && h('div', {}, h('span', { class: 'tag bad' }, 'Ongoing'))),
     h('div', {}, h('h3', {}, a.title), h('div', { class: 'sub small' }, ONCE.includes(a.kind) ? fFull.format(a.start) : `${fFull.format(a.start)}, ${a.open ? 'for ' : 'lasted '}${dur(a)}`, S.sources.length > 1 ? `, ${a.sourceName}` : ''), h('p', {}, a.detail), a.places && h('p', {}, h('b', {}, 'Where: '), a.places.map(x => x.address + ' is in ' + x.country).join(', '), '.'), a.evidence.length > 0 && h('ul', {}, a.evidence.map(x => h('li', {}, x))), a.advice && h('p', {}, h('b', {}, 'What to do: '), a.advice)),
-    h('div', { class: 'acts' }, ['config', 'assembly', 'list'].includes(a.kind) && h('button', { onclick: () => go(a.kind === 'list' && !/^(Settings|Dashboard)/.test(a.sourceName) ? 'lists' : 'configs') }, 'See history'), a.kind === 'log' && h('button', { onclick: () => go('sources') }, 'See sources'), !['drop', 'config', 'assembly', 'list', 'log'].includes(a.kind) && h('button', { onclick: () => go('requests', { range: null, ...q }) }, 'See requests'), h('button', { onclick: () => go('overview', { from: a.start - 30 * 6e4, to: a.last + 30 * 6e4, range: null }) }, 'See traffic'),
-      a.client && !/[ /]/.test(a.client) && a.kind !== 'blacklist' && h('button', { class: 'edit', onclick: e => act(() => enlist('black', a.client, a.title), e.target) }, 'Blacklist'),
-      quietable(a) && h('select', { class: 'edit', 'aria-label': 'Silence this for ' + a.client, onchange: e => act(async () => { const days = Number(e.target.value); if (!days) return; await api('silence', { rules: a.rules, ip: a.client, days }); toast(`No more alerts of this kind about ${a.client} for ${days === 1 ? '1 day' : days + ' days'}. Anything else it does is still reported. You can end this under Lists.`); await refresh(); }, e.target) }, h('option', { value: '' }, 'Silence this for…'), [1, 7, 30, 90].map(d => h('option', { value: d }, d === 1 ? '1 day' : d + ' days'))),
-      a.client && !a.client.includes(' ') && a.kind !== 'blacklist' && sure('Whitelist', 'Ignore everything it does, for ever?', () => enlist('white', a.client, 'was: ' + a.title)),
-      a.rules && a.rules.length > 0 && h('button', { onclick: () => go('settings', { rule: a.rules[0] }) }, 'Adjust rule'),
-      h('button', { onclick: e => act(async () => { await api('ack', { id: a.id, on: !a.acked }); await refresh(); }, e.target) }, a.acked ? 'Reopen' : 'Mark as handled')));
+    // Every button has its own place in two columns, so it is in the same spot on each alert.
+    h('div', { class: 'acts' },
+      h('button', { class: 'left', onclick: () => go('overview', { from: a.start - 30 * 6e4, to: a.last + 30 * 6e4, range: null }) }, 'See traffic'),
+      h('button', { class: 'right', onclick: e => act(async () => { await api('ack', { id: a.id, on: !a.acked }); await refresh(); }, e.target) }, a.acked ? 'Reopen' : 'Mark as handled'),
+      ['config', 'assembly', 'list'].includes(a.kind) && h('button', { class: 'left', onclick: () => go(a.kind === 'list' && !/^(Settings|Dashboard)/.test(a.sourceName) ? 'lists' : 'configs') }, 'See history'),
+      a.kind === 'log' && h('button', { class: 'left', onclick: () => go('sources') }, 'See sources'),
+      !['drop', 'config', 'assembly', 'list', 'log'].includes(a.kind) && h('button', { class: 'left', onclick: () => go('requests', { range: null, ...q }) }, 'See requests'),
+      a.rules && a.rules.length > 0 && h('button', { class: 'right', onclick: () => go('settings', { rule: a.rules[0] }) }, 'Adjust rule'),
+      a.client && !/[ /]/.test(a.client) && a.kind !== 'blacklist' && h('button', { class: 'edit left', onclick: e => act(() => enlist('black', a.client, a.title), e.target) }, 'Blacklist'),
+      a.client && !a.client.includes(' ') && a.kind !== 'blacklist' && sure('Whitelist', 'Ignore everything it does, for ever?', () => enlist('white', a.client, 'was: ' + a.title), 'right'),
+      quietable(a) && h('select', { class: 'edit both', 'aria-label': 'Silence this for ' + a.client, onchange: e => act(async () => { const days = Number(e.target.value); if (!days) return; await api('silence', { rules: a.rules, ip: a.client, days }); toast(`No more alerts of this kind about ${a.client} for ${days === 1 ? '1 day' : days + ' days'}. Anything else it does is still reported. You can end this under Lists.`); await refresh(); }, e.target) }, h('option', { value: '' }, 'Silence this for…'), [1, 7, 30, 90].map(d => h('option', { value: d }, d === 1 ? '1 day' : d + ' days')))));
   if (focus === a.id) { el.style.background = 'var(--wash)'; }
   return el;
 }
 // Some rules are about one address, and only those can be silent for it.
 const quietable = a => a.client && !/[ /]/.test(a.client) && choices && a.rules.length > 0 && a.rules.every(r => choices.rules.some(c => c.id === r && c.client));
 // A button that asks once more before it acts.
-function sure(label, ask, fn) {
-  return h('button', { class: 'edit', onclick: e => { const b = e.target; if (b.dataset.sure) return act(fn, b); b.dataset.sure = 1; b.textContent = ask; setTimeout(() => { delete b.dataset.sure; b.textContent = label; }, 4000); } }, label);
+function sure(label, ask, fn, place = '') {
+  return h('button', { class: 'edit ' + place, onclick: e => { const b = e.target; if (b.dataset.sure) return act(fn, b); b.dataset.sure = 1; b.textContent = ask; setTimeout(() => { delete b.dataset.sure; b.textContent = label; }, 4000); } }, label);
 }
 async function enlist(list, ip, why) {
   await api('lists', { list, action: 'add', entry: ip + ' # ' + (why || 'added from the requests') });
